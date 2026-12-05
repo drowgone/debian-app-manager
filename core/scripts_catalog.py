@@ -325,22 +325,42 @@ def registry_worker():
     json.dump({"changes":{k:asdict(v) for k,v in changes.items()},"warnings":warnings},sys.stdout)
 
 
-def bounded_registry_check(tools, timeout=24):
-    """The GUI must not wait indefinitely on DNS or a provider response."""
+def bounded_registry_check(tools, timeout=24, *, cancelled=None):
+    """Cancel a read-only network child without abandoning or killing a Qt thread."""
+    is_cancelled = cancelled if cancelled is not None else lambda: False
+    if is_cancelled():
+        return {}, []
     try:
-        result=subprocess.run(
-            [sys.executable,"-B","-c","from core.scripts_catalog import registry_worker; registry_worker()"],
-            input=json.dumps([asdict(t) for t in tools],default=str),capture_output=True,text=True,
-            timeout=timeout,cwd=Path(__file__).resolve().parents[1],
-        )
-        if result.returncode:
-            return {},["Registry process failed"]
-        data=json.loads(result.stdout)
-        return {k:UpdateInfo(**v) for k,v in data["changes"].items()}, data["warnings"]
-    except subprocess.TimeoutExpired:
-        return {},["Registry check reached its time limit"]
-    except (OSError,ValueError,TypeError,KeyError):
-        return {},["Registry process unavailable"]
+        payload = json.dumps([asdict(t) for t in tools], default=str)
+        command = [sys.executable, "-B", "-c", "from core.scripts_catalog import registry_worker; registry_worker()"]
+        deadline = monotonic() + timeout
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, cwd=Path(__file__).resolve().parents[1]) as child:
+            try:
+                while True:
+                    if is_cancelled():
+                        return {}, []
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        return {}, ["Registry check reached its time limit"]
+                    try:
+                        stdout, _ = child.communicate(input=payload, timeout=min(.1, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        # communicate() retains pending input internally after a timeout.
+                        payload = None
+                if is_cancelled():
+                    return {}, []
+                if child.returncode:
+                    return {}, ["Registry process failed"]
+                data = json.loads(stdout)
+                return {k: UpdateInfo(**v) for k, v in data["changes"].items()}, data["warnings"]
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate()
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}, ["Registry process unavailable"]
 
 
 def cache_path():

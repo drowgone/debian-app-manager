@@ -556,7 +556,7 @@ def test_scripts_local_inventory_stays_usable_during_slow_registry(window,tmp_pa
     tool=Tool("pip","test-pkg","1",tmp_path/"package",tmp_path,(),(),0)
     entered=Event()
     release=Event()
-    def network(tools):
+    def network(tools, *, cancelled):
         entered.set()
         assert release.wait(5)
         return {},["simulated offline"]
@@ -978,3 +978,55 @@ def test_script_residue_cleaning_is_opt_in_and_reports_count(window):
     assert tr("cleaner.script_residue_scope") in confirmation.call_args.args[1]
     assert tr("cleaner.script_residue_result", removed=2, failed=0) in window._clean_terminal.toPlainText()
     assert "1.0 KiB" in window._clean_summary.text()
+
+
+@pytest.mark.parametrize("transaction", [False, True])
+def test_close_cancels_scripts_registry_without_interrupting_transaction(window,tmp_path,transaction):
+    from threading import Event
+    from core.scripts import Tool
+    from gui.scripts_tab import ScriptJob
+
+    tab=window._scripts
+    entered=Event()
+    cancelled=Event()
+    finished_writing=Event()
+    release=Event()
+    forced=Event()
+    tab.online=tab.registry_pending=True
+    tool=Tool("pip","example","1",tmp_path/"package",tmp_path,(),(),0)
+    tab.tools={tool.key:tool}
+    window.show()
+
+    def network(_tools, *, cancelled):
+        entered.set()
+        until=time.monotonic()+5
+        while not cancelled() and not forced.is_set() and time.monotonic()<until:
+            forced.wait(.01)
+        if cancelled():
+            cancelled_event.set()
+        return {},[]
+
+    cancelled_event=cancelled
+    def active_write():
+        if release.wait(5):
+            finished_writing.set()
+
+    with patch("gui.scripts_tab.bounded_registry_check",side_effect=network):
+        try:
+            tab.start_registry_check()
+            wait_for(entered.is_set)
+            worker=ScriptJob(active_write,window) if transaction else None
+            if worker:
+                worker.start()
+            window.close()
+            wait_for(lambda:cancelled.is_set() and tab.registry_job is None)
+            if worker:
+                assert worker.isRunning() and window.isVisible()
+                assert not finished_writing.is_set()
+                release.set()
+            wait_for(lambda:not window.isVisible())
+            assert not transaction or finished_writing.is_set()
+        finally:
+            forced.set()
+            release.set()
+            wait_for(lambda:tab.registry_job is None)

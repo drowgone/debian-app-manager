@@ -142,6 +142,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(100, self._start_scan)
 
     def closeEvent(self, event):
+        self._scripts.cancel_registry_check()
         if self._planning or any(worker.isRunning() for worker in self.findChildren(QThread)):
             event.ignore()
             if not self._close_pending:

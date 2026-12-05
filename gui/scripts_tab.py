@@ -204,6 +204,7 @@ class ScriptsTab(QWidget):
         self.detail_jobs = set()
         self.check_requested = True
         self.registry_job = None
+        self.registry_cancel = None
         self.registry_pending = False
         self.registry_state = ""
         self.job_phase = ""
@@ -549,8 +550,13 @@ class ScriptsTab(QWidget):
         self.job.start()
         self.selection()
 
+    def cancel_registry_check(self):
+        self.registry_pending = False
+        if self.registry_cancel is not None:
+            self.registry_cancel.set()
+
     def start_registry_check(self):
-        if (not self.online or not self.registry_pending or self.registry_job is not None
+        if (self.window._close_pending or not self.online or not self.registry_pending or self.registry_job is not None
                 or self.job is not None or self.queue_result is not None):
             return
         self.registry_pending=False
@@ -561,13 +567,20 @@ class ScriptsTab(QWidget):
             self.selection()
             return
         snapshot={t.key:t.version for t in tools}
-        job=ScriptJob(lambda:bounded_registry_check(tools),self)
+        cancelled = Event()
+        job=ScriptJob(lambda:bounded_registry_check(tools, cancelled=cancelled.is_set),self)
+        self.registry_cancel=cancelled
         self.registry_job=job
         self.registry_state="scripts.scan_registry"
         self.selection()
 
         def finished():
             self.registry_job=None
+            self.registry_cancel=None
+            if cancelled.is_set() or self.window._close_pending:
+                self.registry_state=""
+                job.deleteLater()
+                return
             changes,notices=job.result if not job.error and job.result else ({},[job.error])
             job.deleteLater()
             if self.online:

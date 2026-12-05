@@ -61,13 +61,47 @@ def test_versions_are_compared_numerically():
     assert not catalog.newer("2","1.10")
 
 
-def test_registry_hard_timeout_returns_control_to_tab(tmp_path):
+def test_registry_hard_timeout_returns_control_to_tab():
     import subprocess
-    tool=Tool("pip","example","1",tmp_path/"example",tmp_path,(),(),0)
-    with patch.object(catalog.subprocess,"run",side_effect=subprocess.TimeoutExpired("registry",24)) as run:
-        changes,notices=catalog.bounded_registry_check([tool])
+    import sys
+
+    launch = subprocess.Popen
+    processes = []
+    def sleeping_child(_command, **kwargs):
+        child = launch([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+        processes.append(child)
+        return child
+
+    with patch.object(catalog.subprocess,"Popen",side_effect=sleeping_child):
+        changes,notices=catalog.bounded_registry_check([],timeout=.15)
     assert not changes and "time limit" in notices[0]
-    assert run.call_args.kwargs["timeout"]==24
+    assert len(processes)==1 and processes[0].returncode is not None
+
+
+def test_registry_cancel_terminates_and_reaps_network_process():
+    import subprocess
+    import sys
+    from threading import Event, Timer
+    from time import monotonic
+
+    launch = subprocess.Popen
+    processes = []
+    cancelled = Event()
+    timer = Timer(.15,cancelled.set)
+    def sleeping_child(_command, **kwargs):
+        child = launch([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+        processes.append(child)
+        timer.start()
+        return child
+
+    try:
+        with patch.object(catalog.subprocess,"Popen",side_effect=sleeping_child):
+            started=monotonic()
+            assert catalog.bounded_registry_check([],cancelled=cancelled.is_set)==({},[])
+        assert monotonic()-started<2
+        assert len(processes)==1 and processes[0].returncode is not None
+    finally:
+        timer.cancel()
 
 
 def test_apt_headless_requires_cli_or_service_evidence_and_rejects_gui_without_launcher(tmp_path):
