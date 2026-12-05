@@ -3,6 +3,8 @@ Tizimni tozalash operatsiyalarini bajaruvchi modul.
 APT keshi, qoldiqlari, Flatpak keraksizlari va systemd loglari uchun.
 """
 
+import os
+from pathlib import Path
 import subprocess
 from typing import Callable
 from core.command import run_streamed
@@ -72,3 +74,21 @@ def clean_flatpak_unused(log_callback: Callable[[str], None] | None = None) -> t
 def clean_journal_logs(log_callback: Callable[[str], None] | None = None) -> tuple[bool, str]:
     """Tizim loglarini oxirgi 3 kunga qisqartiradi."""
     return _run_and_stream(["pkexec", "journalctl", "--vacuum-time=3d"], log_callback)
+
+
+def cleanup_free_space(paths):
+    """Available bytes per affected filesystem, without counting a mount twice."""
+    result = {}
+    for path in set(paths):
+        path = Path(path)
+        try:
+            # Resolved parent still identifies the volume if a cleanup removes a directory.
+            while not path.exists() and path.parent != path:
+                path = path.parent
+            device = path.stat().st_dev
+            if device not in result:
+                fs = os.statvfs(path)
+                result[device] = fs.f_bavail * (fs.f_frsize or fs.f_bsize)
+        except OSError:
+            return None
+    return result or None

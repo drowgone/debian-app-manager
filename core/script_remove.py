@@ -9,6 +9,7 @@ from pathlib import Path
 
 from core.command import run_streamed
 from core.operation_plan import plan_package_operation
+from core.script_residue import capture, remember
 from core.scripts import installed_copy, operate, pip_remove_is_scoped
 from core.scripts_catalog import APT_NAME, apt_inventory
 
@@ -77,10 +78,17 @@ def verify_user_remove(tool):
             or live.runner!=tool.runner or live.modified!=tool.modified):
         return False,"The installed copy changed. Refresh and retry."
     footprint=owned_footprint(live)
+    residue=capture(live,footprint)
     ok,detail=operate(live,"remove")
     if not ok:
         return False,detail
     still=installed_copy(tool)
+    if still is None and residue:
+        try:
+            remember(residue)
+        except OSError as exc:
+            from core.logger import get_logger
+            get_logger().warning("Unable to record verified script residue: %s", exc)
     # A direct npm dependency may disappear from package.json while it is
     # still physically installed because another package needs it.
     leftovers=[p for p in footprint if p.exists() or p.is_symlink()]

@@ -940,3 +940,41 @@ def test_apt_tab_keeps_cli_and_hides_desktop_duplicates_from_old_cache(window,tm
          patch("gui.scripts_tab.write_cache"):
         result=inventory((),(),refresh_updates=False)
     assert result[0]==[cli]
+
+
+def test_cleaning_reports_freed_space_in_result_and_keeps_it_on_tab(window):
+    from gui.i18n import tr
+
+    window._tabs.setCurrentIndex(window._TAB_CLEANER)
+    window.show()
+    window._chk_apt_cache.setChecked(True)
+    with patch.object(window, "_confirm_action", return_value=True), \
+         patch("gui.clean_worker.clean_apt_cache", return_value=(True, "fixture")), \
+         patch("gui.clean_worker.cleanup_free_space", side_effect=[{1:1024}, {1:1024+2*1024**2}]), \
+         patch.object(QMessageBox, "information") as info:
+        window._start_clean_btn.click()
+        wait_for(lambda: info.called)
+    result = tr("cleaner.space_freed", amount="2.0 MiB")
+    assert window._clean_summary.isVisible()
+    assert window._clean_summary.text() == result
+    assert result in window._clean_terminal.toPlainText()
+    assert result in info.call_args.args[2]
+
+
+def test_script_residue_cleaning_is_opt_in_and_reports_count(window):
+    from gui.i18n import tr
+
+    window._tabs.setCurrentIndex(window._TAB_CLEANER)
+    window.show()
+    assert not window._chk_script_residue.isChecked()
+    window._chk_script_residue.setChecked(True)
+    with patch.object(window, "_confirm_action", return_value=True) as confirmation, \
+         patch("gui.clean_worker.residue_locations", return_value=()), \
+         patch("gui.clean_worker.cleanup_free_space", side_effect=[{1:1024}, {1:2048}]), \
+         patch("gui.clean_worker.clean_script_residue", return_value=(2, 0)), \
+         patch.object(QMessageBox, "information") as info:
+        window._start_clean_btn.click()
+        wait_for(lambda: info.called)
+    assert tr("cleaner.script_residue_scope") in confirmation.call_args.args[1]
+    assert tr("cleaner.script_residue_result", removed=2, failed=0) in window._clean_terminal.toPlainText()
+    assert "1.0 KiB" in window._clean_summary.text()

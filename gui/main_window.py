@@ -53,7 +53,7 @@ from gui.animations import (
     OverlayContainer,
 )
 from gui.scripts_tab import ScriptsTab
-from gui.disk_map import DiskMap
+from gui.disk_map import DiskMap, format_bytes
 from gui.update_meter import UpdateMeter
 from gui.app_detail_dialog import AppDetailDialog
 from gui.layout_helpers import CardFrame, CountBadge, InfoBanner, SectionHeader, TabToolbar
@@ -97,6 +97,8 @@ class MainWindow(QMainWindow):
         self._last_boot_info: tuple[str, list[tuple[str, str]]] | None = None
 
         self._clean_results: list[tuple[bool, str]] = []
+        self._clean_complete = False
+        self._clean_change = None
         self._update_check_failed = False
         self._planning = False
         self._plan_worker = None
@@ -551,10 +553,15 @@ class MainWindow(QMainWindow):
             self._chk_flatpak.setText(tr("cleaner.flatpak"))
         if hasattr(self, "_chk_journal"):
             self._chk_journal.setText(tr("cleaner.journal"))
+            self._chk_script_residue.setText(tr("cleaner.script_residue"))
+            self._chk_script_residue.setToolTip(tr("cleaner.script_residue_scope"))
         if hasattr(self, "_start_clean_btn"):
             self._start_clean_btn.setText(f"  {tr('cleaner.start')}")
         if hasattr(self, "_cleaner_header"):
             self._cleaner_header.set_text(tr("cleaner.header"), tr("cleaner.subtitle"), tr("cleaner.info"))
+        if self._clean_complete:
+            self._clean_summary.setText(self._clean_space_text())
+            self._clean_summary.setToolTip(tr("cleaner.space_note"))
             self._autostart_header.set_text(tr("autostart.header"), tr("autostart.subtitle"), tr("autostart.info"))
         if hasattr(self, "_app_count_label"):
             self._populate_apps_table()
@@ -799,6 +806,10 @@ class MainWindow(QMainWindow):
         self._chk_journal.setChecked(False)
         choices.addWidget(self._chk_journal, 2, 0)
 
+        self._chk_script_residue = QCheckBox(tr("cleaner.script_residue"))
+        self._chk_script_residue.setToolTip(tr("cleaner.script_residue_scope"))
+        choices.addWidget(self._chk_script_residue, 2, 1)
+
         layout.addWidget(options_card)
 
         btn_layout = QHBoxLayout()
@@ -812,7 +823,11 @@ class MainWindow(QMainWindow):
         self._start_clean_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._start_clean_btn.clicked.connect(self._start_cleaning)
         btn_layout.addWidget(self._start_clean_btn)
-        btn_layout.addStretch()
+        self._clean_summary = QLabel()
+        self._clean_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self._clean_summary.setWordWrap(True)
+        self._clean_summary.hide()
+        btn_layout.addWidget(self._clean_summary, stretch=1)
 
         layout.addLayout(btn_layout)
 
@@ -1687,18 +1702,25 @@ class MainWindow(QMainWindow):
         do_apt_leftovers = self._chk_apt_leftovers.isChecked()
         do_flatpak = self._chk_flatpak.isChecked()
         do_journal = self._chk_journal.isChecked()
+        do_script_residue = self._chk_script_residue.isChecked()
 
-        if not any([do_apt_cache, do_apt_autoremove, do_apt_leftovers, do_flatpak, do_journal]):
+        if not any([do_apt_cache, do_apt_autoremove, do_apt_leftovers, do_flatpak, do_journal, do_script_residue]):
             QMessageBox.information(self, tr("cleaner.no_options_title"), tr("cleaner.no_options"))
             return
 
         if self._operation_busy():
             return
         options = [self._chk_apt_cache, self._chk_apt_autoremove, self._chk_apt_leftovers, self._chk_flatpak, self._chk_journal]
-        selected = "\n".join("• " + box.text() + tr("cleaner.each_unknown") for box in options if box.isChecked())
+        selected = ["• " + box.text() + tr("cleaner.each_unknown") for box in options if box.isChecked()]
+        if do_script_residue:
+            selected.append("• " + self._chk_script_residue.text() + ": " + tr("cleaner.script_residue_scope"))
+        selected = "\n".join(selected)
         if not self._confirm_action(tr("cleaner.confirm_title"), tr("cleaner.confirm_details", selected=selected), tr("cleaner.confirm_button")):
             return
         self._clean_results = []
+        self._clean_complete = False
+        self._clean_change = None
+        self._clean_summary.hide()
 
         # Terminalni tozalaymiz
         self._clean_terminal.clear()
@@ -1714,7 +1736,8 @@ class MainWindow(QMainWindow):
             do_apt_leftovers=do_apt_leftovers,
             do_flatpak=do_flatpak,
             do_journal=do_journal,
-            parent=self
+            parent=self,
+            do_script_residue=do_script_residue,
         )
         self._clean_worker.progress.connect(self._on_clean_progress)
         self._clean_worker.terminal_output.connect(self._on_clean_terminal_output)
@@ -1738,19 +1761,32 @@ class MainWindow(QMainWindow):
         self._clean_results.append((success, message))
         self._clean_terminal.insertPlainText(("✓ " if success else "✗ ") + message + "\n")
 
-    def _on_clean_finished_all(self) -> None:
+    def _clean_space_text(self) -> str:
+        change = self._clean_change
+        if change is None:
+            return tr("cleaner.space_unknown")
+        key = "cleaner.space_freed" if change >= 0 else "cleaner.space_decreased"
+        return tr(key, amount=format_bytes(abs(change)))
+
+    def _on_clean_finished_all(self, change=None) -> None:
         self._disk_timer.start()
         self._start_clean_btn.setEnabled(True)
         self._start_clean_btn.setText(f"  {tr('cleaner.start')}")
+        self._clean_complete = True
+        self._clean_change = change
+        space = self._clean_space_text()
+        self._clean_summary.setText(space)
+        self._clean_summary.setToolTip(tr("cleaner.space_note"))
+        self._clean_summary.show()
+        self._on_clean_terminal_output("\n" + space + "\n")
         failures = sum(not success for success, _ in self._clean_results)
-        if failures:
-            message = tr("cleaner.partial_result", failed=failures, total=len(self._clean_results))
-            self._status_bar.showMessage(message, 10000)
-            QMessageBox.warning(self, tr("cleaner.result_title"), message)
-        else:
-            message = tr("cleaner.success_result", total=len(self._clean_results))
-            self._status_bar.showMessage(message, 8000)
-            QMessageBox.information(self, tr("cleaner.result_title"), message)
+        total = len(self._clean_results)
+        outcome = (tr("cleaner.partial_result", failed=failures, total=total) if failures
+                   else tr("cleaner.success_result", total=total))
+        self._status_bar.showMessage(space + " · " + outcome, 10000)
+        show = QMessageBox.warning if failures else QMessageBox.information
+        show(self, tr("cleaner.result_title"), outcome + "\n\n" + space
+             + ("\n" + tr("cleaner.space_note") if change is not None else ""))
 
     # ── Yordamchi ──────────────────────────────────────────────────────────
 
