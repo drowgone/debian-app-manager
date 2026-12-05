@@ -37,40 +37,21 @@ def test_is_appimage_managed():
 
 
 def test_extract_metadata_success(tmp_path):
-    """Muvaffaqiyatli extraction holati."""
-    dummy_appimage = tmp_path / "Dummy.AppImage"
-    dummy_appimage.write_text("dummy")
-
-    def mock_run(*args, **kwargs):
-        # subprocess.run o'rnida: cwd ichida 'squashfs-root' yaratamiz
-        # va uning ichiga .desktop va ikonka fayllarini qo'yamiz
-        cwd = kwargs.get("cwd")
-        sq_root = os.path.join(cwd, "squashfs-root")
-        os.makedirs(sq_root)
-        
-        # .desktop
-        desktop_content = "[Desktop Entry]\nName=My App\nIcon=my-icon\nComment=Test"
-        with open(os.path.join(sq_root, "dummy.desktop"), "w") as f:
-            f.write(desktop_content)
-            
-        # ikonka
-        with open(os.path.join(sq_root, "my-icon.png"), "w") as f:
-            f.write("icon-data")
-
-        return mock.Mock(returncode=0)
-
-    icon_cache = tmp_path / "icons"
-    with mock.patch("core.appimage_manager.ICON_CACHE_DIR", str(icon_cache)), \
-         mock.patch("subprocess.run", side_effect=mock_run):
-        metadata = extract_appimage_metadata(str(dummy_appimage))
-    
+    if not all(shutil.which(tool) for tool in ("mksquashfs", "unsquashfs", "prlimit")):
+        pytest.skip("squashfs tools unavailable")
+    contents = tmp_path / "contents"
+    contents.mkdir()
+    (contents / "app.desktop").write_text("[Desktop Entry]\nName=My App\nIcon=example\n")
+    (contents / "example.png").write_bytes(b"icon")
+    fs = tmp_path / "squashfs"
+    subprocess.run(["mksquashfs", str(contents), str(fs), "-processors", "1", "-quiet"], check=True)
+    image = tmp_path / "Dummy.AppImage"
+    image.write_bytes(b"\x7fELF" + bytes(4) + b"AI\x02" + bytes(53) + fs.read_bytes())
+    with mock.patch("core.appimage_manager.ICON_CACHE_DIR", str(tmp_path / "icons")):
+        metadata = extract_appimage_metadata(str(image))
     assert metadata["Name"] == "My App"
-    assert metadata["Comment"] == "Test"
     assert metadata["Icon"].endswith("Dummy.png")
-    
-    # Executable permissions check
-    st = os.stat(str(dummy_appimage))
-    assert st.st_mode & stat.S_IXUSR
+    assert not os.access(image, os.X_OK)
 
 
 def test_extract_metadata_timeout_fallback(tmp_path):
@@ -130,3 +111,28 @@ def test_import_duplicate_filename(mock_dirs, tmp_path):
     assert success is False
     assert "allaqachon mavjud" in message
     assert app is None
+
+
+def test_import_rejects_renamed_executable_without_running_it(mock_dirs, tmp_path):
+    source = tmp_path / "pretend.AppImage"
+    source.write_bytes(b"#!/bin/false\n")
+    with mock.patch("subprocess.run") as run:
+        assert not import_appimage(str(source))[0]
+    run.assert_not_called()
+    assert not (mock_dirs[0] / source.name).exists()
+
+
+def test_appimage_round_trip_and_launcher_conflict(mock_dirs, tmp_path):
+    source = tmp_path / "Demo Tool.AppImage"
+    source.write_bytes(b"\x7fELF" + bytes(4) + b"AI\x02")
+    ok, message, app = import_appimage(str(source))
+    assert ok, message
+    assert os.path.isfile(app.desktop_path)
+    assert remove_appimage(app)[0]
+    assert source.is_file() and not os.path.exists(app.file_path)
+    with open(app.desktop_path, "w") as launcher:
+        launcher.write("existing launcher")
+    assert not import_appimage(str(source))[0]
+    assert not os.path.exists(app.file_path)
+    with open(app.desktop_path) as launcher:
+        assert launcher.read() == "existing launcher"

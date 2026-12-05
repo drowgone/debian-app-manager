@@ -32,12 +32,25 @@ def parse_desktop_entry(path: str) -> dict:
 
 
 def find_desktop_files(directories: list) -> list:
-    """Berilgan papkalardan barcha .desktop fayl yo'llarini topadi."""
+    """Discover desktop IDs in priority order, including nested XDG entries.
+
+    A hidden user override must still shadow a system entry, so precedence is
+    applied before the caller filters Hidden/NoDisplay.
+    """
     found = []
+    seen_ids = set()
     for directory in directories:
         if not os.path.isdir(directory):
             continue
-        for fname in os.listdir(directory):
-            if fname.endswith(".desktop"):
-                found.append(os.path.join(directory, fname))
+        for root, dirs, files in os.walk(directory, followlinks=False):
+            dirs.sort()
+            for filename in sorted(files):
+                if not filename.endswith(".desktop"):
+                    continue
+                path = os.path.join(root, filename)
+                desktop_id = os.path.relpath(path, directory).replace(os.sep, "-")
+                if desktop_id in seen_ids:
+                    continue
+                seen_ids.add(desktop_id)
+                found.append(path)
     return found

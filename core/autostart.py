@@ -9,14 +9,15 @@ XDG standartiga rioya qiladi:
 """
 
 import os
-import shutil
+import stat
+import tempfile
 import subprocess
 from dataclasses import dataclass
 
 from core.desktop_parser import find_desktop_files, parse_desktop_entry
 
 
-USER_AUTOSTART_DIR = os.path.expanduser("~/.config/autostart")
+USER_AUTOSTART_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "autostart")
 SYSTEM_AUTOSTART_DIR = "/etc/xdg/autostart"
 
 
@@ -183,33 +184,24 @@ def _ensure_user_autostart_dir() -> None:
     os.makedirs(USER_AUTOSTART_DIR, exist_ok=True)
 
 
+def _valid_filename(filename: str) -> bool:
+    return bool(filename and filename not in (".", "..") and
+                os.path.basename(filename) == filename and filename.endswith(".desktop"))
+
+
 def _write_override_file(filename: str, hidden: bool) -> str:
-    """
-    Tizim autostart faylini override qilish uchun
-    ~/.config/autostart/ ga fayl yozadi.
-    """
+    """Copy the complete system entry and change only autostart keys."""
+    if not _valid_filename(filename):
+        raise ValueError("Noto'g'ri autostart fayl nomi")
     _ensure_user_autostart_dir()
     override_path = os.path.join(USER_AUTOSTART_DIR, filename)
-
     system_path = os.path.join(SYSTEM_AUTOSTART_DIR, filename)
-    if os.path.isfile(system_path):
-        # Tizim faylini nusxalab, o'zgartirish
-        entry = parse_desktop_entry(system_path)
-    else:
-        entry = {}
-
-    # Override fayl yozish
-    with open(override_path, "w", encoding="utf-8") as f:
-        f.write("[Desktop Entry]\n")
-        # Asl fayl qiymatlarini saqlash
-        for key in ("Type", "Name", "Exec", "Icon", "Comment"):
-            if key in entry:
-                f.write(f"{key}={entry[key]}\n")
-        # Yoqish/o'chirish
-        hidden_str = "true" if hidden else "false"
-        f.write(f"Hidden={hidden_str}\n")
-        f.write(f"X-GNOME-Autostart-enabled={'false' if hidden else 'true'}\n")
-
+    if os.path.lexists(override_path):
+        _update_desktop_file_status(override_path, not hidden)
+        return override_path
+    with open(system_path, encoding="utf-8") as source:
+        lines = _status_lines(source.readlines(), not hidden)
+    _publish_status(override_path, lines, 0o600, create=True)
     return override_path
 
 
@@ -221,6 +213,8 @@ def toggle_autostart(entry: AutostartEntry, enable: bool) -> tuple[bool, str]:
     Foydalanuvchi fayllari to'g'ridan-to'g'ri tahrirlanadi.
     """
     try:
+        if not _valid_filename(entry.filename):
+            return False, "Noto'g'ri autostart fayl nomi"
         user_path = os.path.join(USER_AUTOSTART_DIR, entry.filename)
         status_word = "yoqildi" if enable else "o'chirildi"
 
@@ -240,57 +234,72 @@ def toggle_autostart(entry: AutostartEntry, enable: bool) -> tuple[bool, str]:
             return True, f"'{entry.name}' {status_word} (override yaratildi)"
 
         return False, f"'{entry.name}' fayli topilmadi"
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return False, f"Xatolik: {e}"
 
 
 def _update_desktop_file_status(path: str, enable: bool) -> None:
-    """Desktop faylda Hidden va X-GNOME-Autostart-enabled qiymatlarini yangilaydi."""
-    lines: list[str] = []
-    hidden_set = False
-    autostart_set = False
+    """Update only autostart keys, keeping other desktop-entry content."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, encoding="utf-8") as source:
+        existing = os.fstat(source.fileno())
+        if not stat.S_ISREG(existing.st_mode):
+            raise ValueError("Oddiy desktop fayli talab qilinadi")
+        lines = _status_lines(source.readlines(), enable)
+    _publish_status(path, lines, stat.S_IMODE(existing.st_mode))
 
+
+def _publish_status(path, lines, mode, *, create=False):
+    """Publish a complete entry and keep the original intact on write failure."""
+    fd, staging = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".autostart-")
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            original_lines = f.readlines()
-    except OSError:
-        original_lines = []
+        with os.fdopen(fd, "w", encoding="utf-8") as target:
+            target.writelines(lines)
+            os.fchmod(target.fileno(), mode)
+        if create:
+            os.link(staging, path)
+        else:
+            os.replace(staging, path)
+    finally:
+        if os.path.exists(staging):
+            os.unlink(staging)
 
+
+def _status_lines(original_lines, enable):
+    if not any(line.strip() == "[Desktop Entry]" for line in original_lines):
+        raise ValueError("Desktop Entry bo'limi topilmadi")
+    lines = []
     in_section = False
+    hidden_set = autostart_set = False
     for line in original_lines:
         stripped = line.strip()
-
         if stripped.startswith("["):
+            # Insert missing keys before leaving the target section.
+            if in_section:
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                if not hidden_set:
+                    lines.append(f"Hidden={'false' if enable else 'true'}\n")
+                if not autostart_set:
+                    lines.append(f"X-GNOME-Autostart-enabled={'true' if enable else 'false'}\n")
             in_section = stripped == "[Desktop Entry]"
             lines.append(line)
-            continue
-
-        if in_section:
-            if stripped.startswith("Hidden="):
-                lines.append(f"Hidden={'false' if enable else 'true'}\n")
-                hidden_set = True
-                continue
-            if stripped.startswith("X-GNOME-Autostart-enabled="):
-                lines.append(f"X-GNOME-Autostart-enabled={'true' if enable else 'false'}\n")
-                autostart_set = True
-                continue
-
-        lines.append(line)
-
-    # Agar kalitlar topilmagan bo'lsa, [Desktop Entry] bo'limiga qo'shish
-    if not hidden_set or not autostart_set:
-        result_lines: list[str] = []
-        for line in lines:
-            result_lines.append(line)
-            if line.strip() == "[Desktop Entry]":
-                if not hidden_set:
-                    result_lines.append(f"Hidden={'false' if enable else 'true'}\n")
-                if not autostart_set:
-                    result_lines.append(f"X-GNOME-Autostart-enabled={'true' if enable else 'false'}\n")
-        lines = result_lines
-
-    with open(path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
+        elif in_section and stripped.startswith("Hidden="):
+            lines.append(f"Hidden={'false' if enable else 'true'}\n")
+            hidden_set = True
+        elif in_section and stripped.startswith("X-GNOME-Autostart-enabled="):
+            lines.append(f"X-GNOME-Autostart-enabled={'true' if enable else 'false'}\n")
+            autostart_set = True
+        else:
+            lines.append(line)
+    if in_section:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        if not hidden_set:
+            lines.append(f"Hidden={'false' if enable else 'true'}\n")
+        if not autostart_set:
+            lines.append(f"X-GNOME-Autostart-enabled={'true' if enable else 'false'}\n")
+    return lines
 
 
 def remove_autostart_entry(entry: AutostartEntry) -> tuple[bool, str]:
@@ -301,6 +310,8 @@ def remove_autostart_entry(entry: AutostartEntry) -> tuple[bool, str]:
     Tizim fayli uchun override bilan yashiriladi.
     """
     try:
+        if not _valid_filename(entry.filename):
+            return False, "Noto'g'ri autostart fayl nomi"
         user_path = os.path.join(USER_AUTOSTART_DIR, entry.filename)
 
         if entry.is_system:
@@ -314,19 +325,6 @@ def remove_autostart_entry(entry: AutostartEntry) -> tuple[bool, str]:
             os.remove(user_path)
             return True, f"'{entry.name}' avtoishga tushish ro'yxatidan olib tashlandi"
 
-        # Haqiqiy joylashuvidagi faylni o'chirish (agar ~/.config/autostart/ ichida bo'lsa)
-        if os.path.isfile(entry.desktop_path):
-            real_path = os.path.realpath(entry.desktop_path)
-            # Xavfsizlik: faqat foydalanuvchi papkasidagi fayllarga tegish mumkin
-            user_home = os.path.expanduser("~")
-            if real_path.startswith(user_home):
-                os.remove(entry.desktop_path)
-                return True, f"'{entry.name}' avtoishga tushish ro'yxatidan olib tashlandi"
-            else:
-                # Tizim papkasidagi fayl — override orqali yashirish
-                _write_override_file(entry.filename, hidden=True)
-                return True, f"'{entry.name}' tizim darajasida yashirildi"
-
         return False, f"'{entry.name}' fayli topilmadi"
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return False, f"Xatolik: {e}"

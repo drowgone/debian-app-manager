@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 
-from gui.theme import colors, system_ui_font, info_banner_stylesheet
+from gui.theme import interface_icon, colors, system_ui_font, info_banner_stylesheet
 
 
 class CardFrame(QFrame):
@@ -45,7 +45,9 @@ class SectionHeader(QWidget):
 
         if icon_name:
             icon_label = QLabel()
-            icon = QIcon.fromTheme(icon_name)
+            self._icon_label = icon_label
+            self._icon_name = icon_name
+            icon = interface_icon(icon_name)
             icon_label.setPixmap(icon.pixmap(20, 20))
             icon_label.setFixedSize(20, 20)
             layout.addWidget(icon_label, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -62,12 +64,11 @@ class SectionHeader(QWidget):
         self._title_label = title_label
         title_label.setObjectName("sectionTitle")
         title_label.setFont(system_ui_font(13, bold=True))
-        title_label.setStyleSheet(f"color: {c['text']};")
         title_layout.addWidget(title_label)
 
         # Hover Info (ℹ️) belgisi
         self._info_btn = QLabel()
-        self._info_btn.setPixmap(QIcon.fromTheme("dialog-information-symbolic", QIcon.fromTheme("info")).pixmap(16, 16))
+        self._info_btn.setPixmap(interface_icon("dialog-information-symbolic").pixmap(16, 16))
         self._info_btn.setFixedSize(16, 16)
         self._info_btn.setCursor(Qt.CursorShape.WhatsThisCursor)
         self._info_tooltip = info_tooltip
@@ -81,22 +82,15 @@ class SectionHeader(QWidget):
 
         text_col.addLayout(title_layout)
 
-        sub_label = QLabel(subtitle)
-        self._sub_label = sub_label
-        sub_label.setObjectName("sectionSubtitle")
-        sub_label.setWordWrap(True)
-        sub_label.setFont(system_ui_font(11))
-        sub_label.setStyleSheet(f"color: {c['text_secondary']};")
-        text_col.addWidget(sub_label)
-        if not subtitle:
-            sub_label.hide()
-
+        self.setToolTip(subtitle)
         layout.addLayout(text_col, stretch=1)
 
     def set_text(self, title: str, subtitle: str = "", info_tooltip: str = "") -> None:
+        if hasattr(self, "_icon_label"):
+            self._icon_label.setPixmap(interface_icon(self._icon_name).pixmap(20, 20))
+        self._info_btn.setPixmap(interface_icon("dialog-information-symbolic").pixmap(16, 16))
         self._title_label.setText(title)
-        if self._sub_label is not None:
-            self._sub_label.setText(subtitle)
+        self.setToolTip(subtitle)
         if info_tooltip:
             self._info_tooltip = info_tooltip
             self._info_btn.setToolTip(info_tooltip)
@@ -138,7 +132,7 @@ class TabToolbar(QFrame):
         super().__init__(parent)
         self.setObjectName("toolbar")
         self._layout = QHBoxLayout(self)
-        self._layout.setContentsMargins(12, 10, 12, 10)
+        self._layout.setContentsMargins(7, 3, 7, 3)
         self._layout.setSpacing(10)
 
     def add_widget(
@@ -166,13 +160,6 @@ class CountBadge(QLabel):
         self.setObjectName("countBadge")
         self.setFont(system_ui_font(11, bold=True))
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setStyleSheet(
-            f"background-color: {c['surface_alt']};"
-            f"color: {c['text_secondary']};"
-            f"border: 1px solid {c['border']};"
-            "border-radius: 12px;"
-            "padding: 4px 12px;"
-        )
         self.setMinimumHeight(28)
 
 

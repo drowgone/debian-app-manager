@@ -24,6 +24,7 @@ class AppInfoWidget(QWidget):
         size: str = "",
         date: str = "",
         parent: QWidget | None = None,
+        *, subtitle: str = "",
     ) -> None:
         super().__init__(parent)
         c = colors()
@@ -43,11 +44,12 @@ class AppInfoWidget(QWidget):
         text_layout.setSpacing(2)
 
         name_label = QLabel(name)
+        name_label.setTextFormat(Qt.TextFormat.PlainText)
         name_label.setFont(system_ui_font(12, bold=True))
         name_label.setStyleSheet(f"color: {c['text']};")
         text_layout.addWidget(name_label)
 
-        details_parts: list[str] = []
+        details_parts: list[str] = [subtitle] if subtitle else []
         if version:
             details_parts.append(f"v{version}")
         if size:
@@ -205,7 +207,7 @@ class LaunchButton(QPushButton):
         c = colors()
         self.setStyleSheet(f"""
             QPushButton {{
-                background-color: {c['accent']};
+                background-color: #245c99;
                 color: #ffffff;
                 border: none;
                 border-radius: 4px;
@@ -214,7 +216,7 @@ class LaunchButton(QPushButton):
                 padding: 4px 10px;
             }}
             QPushButton:hover {{
-                background-color: {c['accent_hover']};
+                background-color: #285388;
             }}
             QPushButton:pressed {{
                 background-color: {c['debian']};
@@ -236,7 +238,7 @@ class UpdateButton(QPushButton):
         c = colors()
         self.setStyleSheet(f"""
             QPushButton {{
-                background-color: {c['success']};
+                background-color: #206b40;
                 color: #ffffff;
                 border: none;
                 border-radius: 4px;
@@ -245,7 +247,7 @@ class UpdateButton(QPushButton):
                 padding: 4px 10px;
             }}
             QPushButton:hover {{
-                background-color: #26a269;
+                background-color: #195934;
             }}
             QPushButton:pressed {{
                 background-color: #1a7f37;

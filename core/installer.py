@@ -3,12 +3,14 @@ Fayldan (AppImage, deb, arxivlar) dasturlarni o'rnatish moduli.
 """
 
 import os
-import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 import zipfile
 from typing import Callable
+
+from core.command import run_streamed as _run_and_stream
 
 
 def install_file(
@@ -46,7 +48,7 @@ def install_file(
             progress_callback(f".deb paketi o'rnatilmoqda: {basename}")
         return _install_deb_files([file_path], log_callback, progress_callback)
 
-    if ext.endswith((".tar.xz", ".tar.gz", ".tar.bz2", ".tar", ".zip")):
+    if ext.endswith(ARCHIVE_SUFFIXES):
         return _install_from_archive(file_path, log_callback, progress_callback)
 
     return False, f"Qo'llab-quvvatlanmaydigan fayl formati: {basename}"
@@ -65,47 +67,6 @@ def _progress(
         progress_callback(message)
 
 
-def _run_and_stream(
-    cmd: list[str],
-    log_callback: Callable[[str], None] | None = None,
-    timeout: int = 600,
-) -> tuple[int, str]:
-    """Buyruqni ishga tushirib, chiqishni qatorma-qator log qiladi."""
-    _log(log_callback, f"$ {' '.join(cmd)}\n")
-
-    try:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-    except OSError as e:
-        _log(log_callback, f"Jarayonni ishga tushirishda xatolik: {e}\n")
-        return -1, str(e)
-
-    output_lines: list[str] = []
-    try:
-        if process.stdout:
-            for line in iter(process.stdout.readline, ""):
-                line = line.rstrip("\n")
-                if line:
-                    _log(log_callback, line + "\n")
-                    output_lines.append(line)
-            process.stdout.close()
-        return_code = process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        _log(log_callback, "O'rnatish jarayoni juda uzoq davom etdi (Timeout).\n")
-        return -2, "Timeout"
-    except FileNotFoundError:
-        _log(log_callback, "pkexec buyrug'i topilmadi.\n")
-        return -1, "pkexec topilmadi"
-
-    return return_code, "\n".join(output_lines)
-
-
 def _install_deb_files(
     deb_paths: list[str],
     log_callback: Callable[[str], None] | None = None,
@@ -119,6 +80,14 @@ def _install_deb_files(
     for path in abs_paths:
         if not os.path.isfile(path):
             return False, f"Fayl topilmadi: {path}"
+
+        try:
+            info = subprocess.run(["dpkg-deb", "--field", path, "Package"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, errors="replace", timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"DEB paketini tekshirishda xatolik: {exc}"
+        if info.returncode or not info.stdout.strip():
+            return False, f"DEB paketi yaroqsiz: {os.path.basename(path)}\n{info.stderr.strip()}"
 
     count = len(abs_paths)
     _progress(
@@ -147,90 +116,61 @@ def _install_deb_files(
     return False, f"O'rnatishda xatolik: {err_detail}"
 
 
-def _is_safe_member_path(base_dir: str, member_path: str) -> bool:
-    """Arxiv a'zosi maqsad papka ichida ekanini tekshiradi (path traversal himoyasi)."""
-    base = os.path.abspath(base_dir)
-    target = os.path.abspath(os.path.join(base_dir, member_path))
-    return target == base or target.startswith(base + os.sep)
+ARCHIVE_SUFFIXES = (".zip", ".tar", ".tar.xz", ".tar.gz", ".tar.bz2")
+_MAX_MEMBERS = 4096
+_MAX_PACKAGE = 1024 ** 3
+_MAX_TOTAL = 2 * 1024 ** 3
 
 
-def _safe_extract_zip(zip_ref: zipfile.ZipFile, dest_dir: str) -> None:
-    for member in zip_ref.infolist():
-        if not _is_safe_member_path(dest_dir, member.filename):
-            raise zipfile.BadZipFile(f"Xavfli yo'l aniqlandi: {member.filename}")
-    # Symlink traversal/creation himoyasi
-    for member in zip_ref.infolist():
-        # Zip slip va symlink orqali zararli link yaratilishidan himoya qilish
-        target_path = os.path.abspath(os.path.join(dest_dir, member.filename))
-        # Agar a'zo symlink bo'lsa yoki symlinkka o'xshasa, xavfsizlik uchun rad etamiz
-        # Zip file attributes dagi symlink bitini tekshirish:
-        if (member.external_attr >> 16) & 0o120000 == 0o120000:
-            raise zipfile.BadZipFile(f"Symlink arxiv ichida taqiqlangan: {member.filename}")
-    zip_ref.extractall(dest_dir)
+def prepare_archive(archive_path: str, directory: str) -> list[str]:
+    """Stage regular .deb files in a private directory for review and install."""
+    count = total = 0
+    packages = []
+
+    def stage(name, size, is_dir, regular, open_member):
+        nonlocal count, total
+        count += 1
+        total += size
+        if count > _MAX_MEMBERS or size > _MAX_PACKAGE or total > _MAX_TOTAL:
+            raise ValueError("Arxiv hajmi yoki fayllar soni limitdan oshdi.")
+        if os.path.isabs(name) or ".." in name.split("/") or not (regular or is_dir):
+            raise ValueError(f"Arxivdagi yo‘l yoki fayl turi ruxsat etilmagan: {name}")
+        if is_dir or not name.lower().endswith(".deb"):
+            return
+        path = os.path.join(directory, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open_member() as source, open(path, "xb") as dest:
+            remaining = size
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError(f"Arxivdagi fayl to‘liq emas: {name}")
+                dest.write(chunk)
+                remaining -= len(chunk)
+            if source.read(1):
+                raise ValueError(f"Arxivdagi fayl hajmi noto‘g‘ri: {name}")
+        packages.append(path)
+
+    if archive_path.lower().endswith(".zip"):
+        with zipfile.ZipFile(archive_path) as archive:
+            for item in archive.infolist():
+                mode = stat.S_IFMT(item.external_attr >> 16)
+                stage(item.filename, item.file_size, item.is_dir() and mode in (0, stat.S_IFDIR),
+                      mode in (0, stat.S_IFREG), lambda: archive.open(item))
+    else:
+        with tarfile.open(archive_path, "r|*") as archive:
+            for item in archive:
+                stage(item.name, item.size, item.isdir(), item.isfile(), lambda: archive.extractfile(item))
+    if not packages:
+        raise ValueError("Arxiv ichidan hech qanday .deb fayl topilmadi.")
+    return sorted(packages)
 
 
-def _safe_extract_tar(tar_ref: tarfile.TarFile, dest_dir: str) -> None:
-    for member in tar_ref.getmembers():
-        if not _is_safe_member_path(dest_dir, member.name):
-            raise tarfile.TarError(f"Xavfli yo'l aniqlandi: {member.name}")
-        # Symlink va hardlink traversal himoyasi
-        if member.issym() or member.islnk():
-            # Agar link tashqariga yo'naltirilsa rad etamiz
-            link_target = member.linkname
-            if os.path.isabs(link_target) or ".." in link_target:
-                raise tarfile.TarError(f"Zararli havola aniqlandi: {member.name} -> {link_target}")
-
-    extract_kwargs: dict = {}
-    if hasattr(tarfile, "data_filter"):
-        extract_kwargs["filter"] = "data"
-    tar_ref.extractall(dest_dir, **extract_kwargs)
-
-
-def _find_deb_files(directory: str) -> list[str]:
-    deb_files: list[str] = []
-    for root, _, files in os.walk(directory):
-        for filename in files:
-            if filename.lower().endswith(".deb"):
-                deb_files.append(os.path.join(root, filename))
-    return sorted(deb_files)
-
-
-def _install_from_archive(
-    archive_path: str,
-    log_callback: Callable[[str], None] | None = None,
-    progress_callback: Callable[[str], None] | None = None,
-) -> tuple[bool, str]:
-    """Arxivni vaqtinchalik papkaga ochadi va barcha .deb fayllarni o'rnatadi."""
-    basename = os.path.basename(archive_path)
-    _progress(progress_callback, f"Arxiv ochilmoqda: {basename}")
-    _log(log_callback, f"Arxiv: {archive_path}\n")
-
-    tmp_dir = tempfile.mkdtemp(prefix="dam_archive_")
+def _install_from_archive(archive_path, log_callback=None, progress_callback=None):
+    _progress(progress_callback, f"Arxiv ochilmoqda: {os.path.basename(archive_path)}")
     try:
-        try:
-            if archive_path.lower().endswith(".zip"):
-                _log(log_callback, "ZIP arxiv ochilmoqda...\n")
-                with zipfile.ZipFile(archive_path, "r") as zip_ref:
-                    _safe_extract_zip(zip_ref, tmp_dir)
-            else:
-                _log(log_callback, "TAR arxiv ochilmoqda...\n")
-                with tarfile.open(archive_path, "r") as tar_ref:
-                    _safe_extract_tar(tar_ref, tmp_dir)
-        except (zipfile.BadZipFile, tarfile.TarError, OSError) as e:
-            return False, f"Arxivni ochishda xatolik: {e}"
-
-        deb_files = _find_deb_files(tmp_dir)
-        if not deb_files:
-            return False, (
-                f"Arxiv ichidan hech qanday .deb fayl topilmadi: {basename}"
-            )
-
-        _log(log_callback, f"{len(deb_files)} ta .deb fayl topildi:\n")
-        for deb in deb_files:
-            _log(log_callback, f"  • {os.path.basename(deb)}\n")
-        _log(log_callback, "\n")
-
-        return _install_deb_files(deb_files, log_callback, progress_callback)
-    finally:
-        _log(log_callback, "Vaqtinchalik fayllar tozalanmoqda...\n")
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        with tempfile.TemporaryDirectory(prefix="dam_archive_") as directory:
+            paths = prepare_archive(archive_path, directory)
+            return _install_deb_files(paths, log_callback, progress_callback)
+    except (ValueError, OSError, RuntimeError, EOFError, tarfile.TarError, zipfile.BadZipFile) as exc:
+        return False, f"Arxivni ochishda xatolik: {exc}"

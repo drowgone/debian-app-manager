@@ -1,26 +1,53 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DESKTOP_DIR="$HOME/.local/share/applications"
-DESKTOP_FILE="$DESKTOP_DIR/debian-app-manager.desktop"
+project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+python="$project_dir/venv/bin/python"
+desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 
-mkdir -p "$DESKTOP_DIR"
+if [[ ! -x "$python" ]]; then
+    python3 -m venv "$project_dir/venv"
+fi
+if ! "$python" -c 'from PySide6.QtWidgets import QApplication; from packaging.requirements import Requirement' 2>/dev/null; then
+    "$python" -m pip install -r "$project_dir/requirements.txt"
+fi
 
-cat << DESKTOP_ENTRY > "$DESKTOP_FILE"
-[Desktop Entry]
-Version=1.0
+mkdir -p -- "$desktop_dir"
+staged=$(mktemp -d -- "$desktop_dir/.dam-install.XXXXXXXX")
+trap 'rm -rf -- "$staged"' EXIT
+entry="$staged/debian-app-manager.desktop"
+"$python" - "$project_dir" "$entry" <<'PY'
+from pathlib import Path
+import sys
+
+project = Path(sys.argv[1])
+
+def quote_exec(path):
+    value = str(path)
+    if "\n" in value or "\r" in value:
+        raise ValueError("Loyiha papkasi nomida yangi qator bor.")
+    value = "".join("\\" + ch if ch in '\\"$`' else ch for ch in value)
+    return '"' + value.replace("\\", "\\\\").replace("%", "%%") + '"'
+
+Path(sys.argv[2]).write_text(f"""[Desktop Entry]
 Type=Application
 Name=Debian App Manager
-Comment=Debian uchun tashqi dasturlarni boshqarish vositasi
-Exec="$PROJECT_DIR/venv/bin/python" "$PROJECT_DIR/main.py"
+Name[uz]=Debian dastur boshqaruvchisi
+Name[ru]=Менеджер приложений Debian
+Comment=Manage installed applications and startup entries
+Comment[uz]=Dasturlar va avtoishga tushish yozuvlarini boshqarish
+Exec={quote_exec(project / 'venv/bin/python')} {quote_exec(project / 'main.py')}
 Icon=system-software-install
 Terminal=false
-Categories=System;Utility;
-Keywords=apt;snap;flatpak;app;manager;
-DESKTOP_ENTRY
-
-chmod +x "$DESKTOP_FILE"
-update-desktop-database "$DESKTOP_DIR"
-
-# GNOME Shell keshini yangilash uchrn
-touch "$DESKTOP_DIR"
+Categories=Settings;PackageManager;
+Keywords=apt;snap;flatpak;appimage;
+""", encoding="utf-8")
+PY
+if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$entry"
+fi
+mv -f -- "$entry" "$desktop_dir/debian-app-manager.desktop"
+if command -v update-desktop-database >/dev/null; then
+    update-desktop-database "$desktop_dir"
+fi
+echo "Debian App Manager ilovalar menyusiga qo‘shildi."

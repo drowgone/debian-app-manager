@@ -15,6 +15,7 @@ from PySide6.QtGui import QIcon
 
 from core.scanner import App
 from core.desktop_parser import parse_desktop_entry
+from gui.update_meter import UpdateMeter
 from gui.i18n import tr
 from gui.theme import colors, system_ui_font
 from gui.widgets import SourceBadge, LaunchButton, UpdateButton, RemoveButton
@@ -48,6 +49,7 @@ class _DetailRow(QWidget):
         layout.addWidget(key)
 
         val = QLabel(value or "—")
+        val.setTextFormat(Qt.TextFormat.PlainText)
         val.setFont(system_ui_font(10))
         val.setStyleSheet(f"color: {c['text']};")
         val.setWordWrap(True)
@@ -62,7 +64,9 @@ class AppDetailDialog(QDialog):
     remove_requested = Signal()
     update_requested = Signal()
 
-    def __init__(self, app: App, icon: QIcon, parent: QWidget | None = None) -> None:
+    def __init__(self, app: App, icon: QIcon, parent: QWidget | None = None, *,
+                 source_text=None, extra_rows=(), show_launch=True, show_remove=True,
+                 show_update=None, description="") -> None:
         super().__init__(parent)
         self._app = app
         c = colors()
@@ -73,6 +77,7 @@ class AppDetailDialog(QDialog):
         self.setStyleSheet(f"QDialog {{ background-color: {c['surface']}; }}")
 
         root = QVBoxLayout(self)
+        self.content_layout = root
         root.setContentsMargins(20, 20, 20, 16)
         root.setSpacing(16)
 
@@ -93,6 +98,7 @@ class AppDetailDialog(QDialog):
         title_col.setSpacing(6)
 
         name_label = QLabel(app.name)
+        name_label.setTextFormat(Qt.TextFormat.PlainText)
         name_label.setFont(system_ui_font(16, bold=True))
         name_label.setStyleSheet(f"color: {c['text']};")
         name_label.setWordWrap(True)
@@ -100,7 +106,10 @@ class AppDetailDialog(QDialog):
 
         badge_row = QHBoxLayout()
         badge_row.setSpacing(8)
-        badge_row.addWidget(SourceBadge(app.source))
+        badge = SourceBadge(app.source)
+        if source_text:
+            badge.setText(source_text)
+        badge_row.addWidget(badge)
         if app.has_update:
             upd = QLabel(f" {tr('badge.update')} ")
             upd.setFont(system_ui_font(9, bold=True))
@@ -136,19 +145,22 @@ class AppDetailDialog(QDialog):
         desktop_meta = self._desktop_meta(app)
 
         rows: list[tuple[str, str]] = [
-            (tr("detail.source"), tr(_SOURCE_LABELS.get(app.source, app.source))),
+            (tr("detail.source"), source_text or tr(_SOURCE_LABELS.get(app.source, app.source))),
             (tr("detail.identifier"), app.identifier),
         ]
         if app.version:
             rows.append((tr("detail.version"), app.version))
         if app.has_update and app.new_version:
             rows.append((tr("detail.new_version"), app.new_version))
+        if app.has_update:
+            rows.append((tr("meter.download"), app.update_size or tr("unknown")))
         if app.size:
             rows.append((tr("detail.size"), app.size))
         if app.date:
             rows.append((tr("detail.date"), app.date))
-        if desktop_meta.get("Comment"):
-            rows.append((tr("detail.description"), desktop_meta["Comment"]))
+        description=description or desktop_meta.get("Comment")
+        if description:
+            rows.append((tr("detail.description"), description))
         if desktop_meta.get("Categories"):
             rows.append((tr("detail.category"), desktop_meta["Categories"].replace(";", " · ")))
         if app.exec_line:
@@ -156,7 +168,7 @@ class AppDetailDialog(QDialog):
         if app.desktop_path:
             rows.append((tr("detail.desktop"), app.desktop_path))
 
-        for label, value in rows:
+        for label, value in (*rows,*extra_rows):
             grid.addWidget(_DetailRow(label, value))
 
         grid.addStretch()
@@ -181,6 +193,8 @@ class AppDetailDialog(QDialog):
 
         self._progress_container.hide()
         root.addWidget(self._progress_container)
+        self.update_meter = UpdateMeter()
+        root.addWidget(self.update_meter)
 
         # ── Tugmalar ──
         self._btn_row = QHBoxLayout()
@@ -193,9 +207,12 @@ class AppDetailDialog(QDialog):
             self._launch_btn.setToolTip(tr("detail.no_launch"))
         self._launch_btn.clicked.connect(self.launch_requested.emit)
         self._btn_row.addWidget(self._launch_btn)
+        self._launch_btn.setVisible(show_launch)
 
         self._update_btn: UpdateButton | None = None
-        if app.has_update and app.source in ("apt", "snap", "flatpak"):
+        if show_update is None:
+            show_update=app.has_update and app.source in ("apt","snap","flatpak")
+        if show_update:
             self._update_btn = UpdateButton()
             self._update_btn.clicked.connect(self.update_requested.emit)
             self._btn_row.addWidget(self._update_btn)
@@ -203,6 +220,7 @@ class AppDetailDialog(QDialog):
         self._remove_btn = RemoveButton()
         self._remove_btn.clicked.connect(self.remove_requested.emit)
         self._btn_row.addWidget(self._remove_btn)
+        self._remove_btn.setVisible(show_remove)
 
         self._btn_row.addStretch()
 
@@ -233,6 +251,11 @@ class AppDetailDialog(QDialog):
             self._update_btn.setEnabled(False)
         self._close_btn.setEnabled(False)
 
+        self.update_meter.hide()
+        if operation == "update":
+            self._progress_container.hide()
+            self.update_meter.start(self._app.name)
+            return
         layout = self._progress_container.layout()
         if layout is not None:
             old_item = layout.itemAt(1)
@@ -258,6 +281,8 @@ class AppDetailDialog(QDialog):
         self, success: bool, message: str, *, auto_close: bool = False
     ) -> None:
         """Jarayon tugaganda natijani ko'rsatadi."""
+        if not self.update_meter.isHidden():
+            self.update_meter.finish(success, message)
         self._status_label.stop()
         c = colors()
 

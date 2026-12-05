@@ -219,3 +219,14 @@ class TestRemoveAutostartEntry:
         success, message = remove_autostart_entry(entry)
         assert success is True
         mock_remove.assert_called_once_with(user_path)
+
+
+def test_failed_autostart_write_preserves_entry(tmp_path):
+    from core.autostart import _update_desktop_file_status
+    entry = tmp_path / "demo.desktop"
+    original = "[Desktop Entry]\nName=Example\nExec=true\n"
+    entry.write_text(original)
+    with patch("core.autostart.os.replace", side_effect=OSError("disk full")), pytest.raises(OSError):
+        _update_desktop_file_status(str(entry), False)
+    assert entry.read_text() == original
+    assert list(tmp_path.iterdir()) == [entry]

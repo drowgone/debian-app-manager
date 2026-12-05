@@ -151,9 +151,7 @@ class TestIsLibraryPackage:
 
     def test_libre_office_not_library(self) -> None:
         # "libreoffice" "lib" bilan boshlansa ham, bu kutubxona emas
-        # Lekin bizning oddiy tekshiruv uni filtrlab yuboradi
-        # Bu ma'lum cheklov — murakkab mantiq kerak bo'lmasa, bu yetarli
-        assert _is_library_package("libreoffice") is True
+        assert _is_library_package("libreoffice") is False
 
 
 class TestBuildAppList:

@@ -5,44 +5,11 @@ APT keshi, qoldiqlari, Flatpak keraksizlari va systemd loglari uchun.
 
 import subprocess
 from typing import Callable
+from core.command import run_streamed
 
 def _run_and_stream(cmd: list[str], log_callback: Callable[[str], None] | None = None) -> tuple[bool, str]:
-    """Buyruqni ishga tushirib, natijani qatorma-qator qaytaradi."""
-    if log_callback:
-        log_callback(f"$ {' '.join(cmd)}\n")
-        
-    try:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            universal_newlines=True
-        )
-        
-        output_lines = []
-        if process.stdout:
-            for line in iter(process.stdout.readline, ""):
-                line = line.strip()
-                if line:
-                    if log_callback:
-                        log_callback(line + "\n")
-                    output_lines.append(line)
-            process.stdout.close()
-        return_code = process.wait()
-        
-        if return_code == 0:
-            return True, "Muvaffaqiyatli yakunlandi."
-        else:
-            err_msg = "Xatolik yuz berdi."
-            if output_lines:
-                err_msg = output_lines[-1]
-            return False, err_msg
-    except Exception as e:
-        if log_callback:
-            log_callback(f"Xatolik: {e}\n")
-        return False, str(e)
+    code, output = run_streamed(cmd, log_callback)
+    return (True, "Muvaffaqiyatli yakunlandi.") if code == 0 else (False, output or f"Xatolik ({code})")
 
 
 def clean_apt_cache(log_callback: Callable[[str], None] | None = None) -> tuple[bool, str]:
@@ -63,7 +30,7 @@ def clean_apt_leftovers(log_callback: Callable[[str], None] | None = None) -> tu
             
         res_list = subprocess.run(
             ["dpkg", "-l"],
-            capture_output=True, text=True
+            capture_output=True, text=True, timeout=30
         )
         if res_list.returncode != 0:
             if log_callback:

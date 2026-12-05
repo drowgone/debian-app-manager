@@ -48,7 +48,7 @@ class ScanWorker(QThread):
             self.error_occurred.emit(f"Avtoishga tushish ro'yxatini o'qishda xatolik: {e}")
 
 
-class RemoveWorker(QThread):
+class ActionWorker(QThread):
     """
     Dasturni o'chirish jarayonini background'da bajaradi.
 
@@ -75,28 +75,34 @@ class RemoveWorker(QThread):
         except Exception as e:
             self.finished.emit(False, f"Kutilmagan xatolik: {e}")
 
-from core.updater import get_apt_updates, get_snap_updates, get_flatpak_updates
+from core.updater import check_apt_updates, check_snap_updates, check_flatpak_updates
 
 class UpdateCheckWorker(QThread):
     """
     Background'da barcha manbalardan yangilanishlarni qidiradi.
     Signals:
-        updates_ready: dict[str, str] (identifier -> yangi versiya)
+        updates_ready: dict[tuple[str, str], str] ((source, identifier) -> version)
     """
-    updates_ready = Signal(dict)
+    updates_ready = Signal(object)
+    source_missing = Signal(str)
+    check_failed = Signal(str)
 
     def run(self) -> None:
         updates = {}
-        try:
-            updates.update(get_apt_updates())
-            updates.update(get_snap_updates())
-            updates.update(get_flatpak_updates())
-        except Exception:
-            pass
+        for source, check in (("apt", check_apt_updates), ("snap", check_snap_updates), ("flatpak", check_flatpak_updates)):
+            try:
+                result = check()
+                if result.status == "unavailable":
+                    self.source_missing.emit(source)
+                elif result.status != "ok":
+                    self.check_failed.emit(f"{source} ({result.status}): {result.detail}")
+                else:
+                    updates.update({(source, identifier): (version, result.sizes.get(identifier, "")) for identifier, version in result.updates.items()})
+            except Exception as exc:
+                self.check_failed.emit(f"{source}: {exc}")
         self.updates_ready.emit(updates)
 
 
-import subprocess
 
 class UpdateWorker(QThread):
     """
@@ -105,8 +111,8 @@ class UpdateWorker(QThread):
         finished: O'rnatish natijasi (success)
         progress_updated: real vaqt rejimida yuklash holati (masalan: "45% (12 MB / 25 MB)")
     """
-    finished = Signal(bool)
-    progress_updated = Signal(str)
+    finished = Signal(bool, str)
+    progress_updated = Signal(str, int)
 
     def __init__(
         self,
@@ -121,70 +127,12 @@ class UpdateWorker(QThread):
         self._source = source
 
     def run(self) -> None:
-        if self._source == "apt":
-            cmd = ["pkexec", "apt-get", "install", "--only-upgrade", "-y", self._identifier]
-            self._run_and_parse_apt(cmd)
-        elif self._source == "flatpak":
-            cmd = ["flatpak", "update", "--noninteractive", "-y", self._identifier]
-            self._run_and_parse_flatpak(cmd)
-        else:
-            try:
-                success = self._update_func(self._identifier)
-                self.finished.emit(success)
-            except Exception:
-                self.finished.emit(False)
-
-    def _run_and_parse_apt(self, cmd: list[str]) -> None:
+        # Always use the core adapter so validation and authorization are not bypassed.
         try:
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                universal_newlines=True
-            )
-            if process.stdout:
-                for line in iter(process.stdout.readline, ""):
-                    line_str = line.strip()
-                    # APT yuklash jarayonini aniqlash: "Get:1 ... [12.5 MB/25.0 MB] 50%"
-                    if "Get:" in line_str and "%" in line_str:
-                        try:
-                            parts = line_str.split()
-                            percent = [p for p in parts if "%" in p][0]
-                            sizes = [p for p in parts if "B" in p or "B/" in p]
-                            size_str = f" ({sizes[-1]})" if sizes else ""
-                            self.progress_updated.emit(f"{percent}{size_str}")
-                        except Exception:
-                            pass
-            process.wait()
-            self.finished.emit(process.returncode == 0)
-        except Exception:
-            self.finished.emit(False)
-
-    def _run_and_parse_flatpak(self, cmd: list[str]) -> None:
-        try:
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                universal_newlines=True
-            )
-            if process.stdout:
-                for line in iter(process.stdout.readline, ""):
-                    line_str = line.strip()
-                    # Flatpak progress formati: "Downloading ... 45%"
-                    if "Downloading" in line_str or "Installing" in line_str:
-                        parts = line_str.split()
-                        percent_parts = [p for p in parts if "%" in p]
-                        if percent_parts:
-                            self.progress_updated.emit(percent_parts[0])
-            process.wait()
-            self.finished.emit(process.returncode == 0)
-        except Exception:
-            self.finished.emit(False)
+            ok = self._update_func(self._identifier, self.progress_updated.emit)
+            self.finished.emit(bool(ok), getattr(ok, "detail", ""))
+        except Exception as exc:
+            self.finished.emit(False, str(exc))
 
 
 class InstallWorker(QThread):
@@ -193,18 +141,54 @@ class InstallWorker(QThread):
     terminal_output = Signal(str)
     finished = Signal(bool, str)
 
-    def __init__(self, file_path: str, parent=None):
+    def __init__(self, file_path: str, parent=None, packages=None):
         super().__init__(parent)
         self.file_path = file_path
+        self.packages = packages
 
     def run(self):
-        from core.installer import install_file
+        from core.installer import install_file, _install_deb_files
         try:
-            success, message = install_file(
-                self.file_path,
+            installer = _install_deb_files if self.packages else install_file
+            success, message = installer(
+                self.packages or self.file_path,
                 log_callback=self.terminal_output.emit,
                 progress_callback=self.progress.emit,
             )
             self.finished.emit(success, message)
         except Exception as e:
             self.finished.emit(False, f"Kutilmagan xatolik: {e}")
+
+
+class PackagePlanWorker(QThread):
+    """Build or recheck a package plan without blocking the UI thread."""
+    result_ready = Signal(object)
+
+    def __init__(self, source: str, action: str, identifier: str, parent=None):
+        super().__init__(parent)
+        self.source, self.action, self.identifier = source, action, identifier
+
+    def run(self):
+        try:
+            from core.operation_plan import plan_package_operation
+            plan = plan_package_operation(self.source, self.action, self.identifier)
+            self.result_ready.emit((plan, ""))
+        except Exception as exc:
+            self.result_ready.emit((None, str(exc)))
+
+class ArchiveReviewWorker(QThread):
+    ready = Signal(object, str)
+
+    def __init__(self, path, directory, parent):
+        super().__init__(parent)
+        self.path = path
+        self.directory = directory
+
+    def run(self):
+        from core.installer import prepare_archive
+        try:
+            paths = prepare_archive(self.path, self.directory)
+        except Exception as exc:
+            self.ready.emit([], str(exc))
+        else:
+            self.ready.emit(paths, "")

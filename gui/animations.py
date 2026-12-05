@@ -184,13 +184,8 @@ class OperationOverlay(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("operationOverlay")
-        c = theme_colors()
-        self.setStyleSheet(f"""
-            QFrame#operationOverlay {{
-                background-color: {c['overlay_bg']};
-                border-radius: 6px;
-            }}
-        """)
+        self._operating = False
+        self._transition = None
         self.hide()
 
         layout = QVBoxLayout(self)
@@ -198,32 +193,54 @@ class OperationOverlay(QFrame):
         layout.setSpacing(16)
 
         self._spinner = SpinnerWidget(size=56)
+        self._spinner.stop()
         layout.addWidget(self._spinner, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self._label = TextSpinnerLabel(tr("progress.scan"))
-        self._label.setStyleSheet(
-            f"color: {c['accent']}; font-weight: 600; font-size: 14px;"
-        )
         layout.addWidget(self._label, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self._sub_label = QLabel("")
         self._sub_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._sub_label.setStyleSheet(f"color: {c['text_muted']}; font-size: 12px;")
         layout.addWidget(self._sub_label, alignment=Qt.AlignmentFlag.AlignCenter)
 
-    def show_operation(self, message: str, sub_message: str = "", color: str | None = None) -> None:
-        color = color or theme_colors()["accent"]
+    def update_operation(self, message: str, sub_message: str = "", color: str | None = None) -> None:
+        c = theme_colors()
+        color = color or c["accent"]
+        self.setStyleSheet(f"""
+            QFrame#operationOverlay {{
+                background-color: {c['overlay_bg']};
+                border-radius: 6px;
+            }}
+        """)
+        self._sub_label.setStyleSheet(f"color: {c['text_muted']}; font-size: 12px;")
         self._label.set_text(message)
         self._label.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 14px;")
         self._sub_label.setText(sub_message)
         self._spinner._color = QColor(color)  # noqa: SLF001
+
+    def _stop_transition(self) -> None:
+        if self._transition is not None:
+            self._transition.stop()
+            self._transition.deleteLater()
+            self._transition = None
+
+    def show_operation(self, message: str, sub_message: str = "", color: str | None = None) -> None:
+        self.update_operation(message, sub_message, color)
+        if self._operating:
+            return
+        self._operating = True
+        self._stop_transition()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         self._spinner.start()
         self._label.start()
         self.show()
         self.raise_()
-        FadeAnimator.fade_in(self, duration_ms=300)
+        self._transition = FadeAnimator.fade_in(self, duration_ms=300)
 
     def hide_operation(self, on_finished=None) -> None:
+        self._operating = False
+        self._stop_transition()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._spinner.stop()
         self._label.stop()
 
@@ -232,7 +249,7 @@ class OperationOverlay(QFrame):
             if on_finished:
                 on_finished()
 
-        FadeAnimator.fade_out(self, duration_ms=250, on_finished=_done)
+        self._transition = FadeAnimator.fade_out(self, duration_ms=250, on_finished=_done)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -279,8 +296,16 @@ class AnimatedProgressBar(QProgressBar):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._animate)
-        self._timer.start(50)
         self._apply_style()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.minimum() == self.maximum():
+            self._timer.start(50)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
 
     def _animate(self) -> None:
         self._offset = (self._offset + 3) % 200
@@ -489,6 +514,12 @@ class RotatingIconButton:
         self._frame = 0
         self._timer = QTimer(button)
         self._timer.timeout.connect(self._tick)
+
+    def set_labels(self, idle_text, busy_text):
+        self._idle_text = idle_text
+        self._busy_text = busy_text
+        if not self._timer.isActive():
+            self._button.setText(idle_text)
 
     def start(self) -> None:
         self._button.setEnabled(False)

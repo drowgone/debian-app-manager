@@ -7,22 +7,24 @@ Ikkita tab:
 """
 
 import os
+import tempfile
 from functools import partial
+from shiboken6 import isValid
 
 from datetime import datetime
 
 from PySide6.QtWidgets import (
-    QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
+    QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
     QTableWidget, QTableWidgetItem, QLineEdit, QComboBox,
     QPushButton, QHeaderView, QMessageBox, QCheckBox,
-    QStatusBar, QLabel, QAbstractItemView, QProgressBar, QSizePolicy,
-    QListWidget, QTextEdit, QDialog, QFrame,
+    QStatusBar, QLabel, QAbstractItemView, QProgressBar, QSizePolicy, QMenu,
+    QGridLayout, QStyle, QDialogButtonBox, QListWidgetItem, QListWidget, QTextEdit, QDialog, QFrame,
 )
-from PySide6.QtCore import Qt, QTimer, QSize, QSignalBlocker
-from PySide6.QtGui import QIcon, QColor
+from PySide6.QtCore import Qt, QTimer, QSize, QSignalBlocker, QThread, QSettings
+from PySide6.QtGui import QIcon, QColor, QKeySequence, QShortcut
 
 from gui.theme import (
-    colors, system_ui_font, build_stylesheet,
+    apply_palette, interface_icon, colors, system_ui_font, build_stylesheet,
     terminal_stylesheet, info_banner_stylesheet,
     TAB_ICONS, ACTION_ICONS,
 )
@@ -38,7 +40,8 @@ from core.remover import (
     remove_apt_package, remove_snap_package,
     remove_flatpak_app, remove_manual_app, get_manual_app_binary,
 )
-from gui.scan_worker import ScanWorker, RemoveWorker, UpdateCheckWorker, UpdateWorker, InstallWorker
+from core.installer import ARCHIVE_SUFFIXES
+from gui.scan_worker import ArchiveReviewWorker, ScanWorker, ActionWorker, UpdateCheckWorker, UpdateWorker, InstallWorker, PackagePlanWorker
 from gui.clean_worker import CleanWorker
 from gui.widgets import (
     SourceBadge, RemoveButton, AutostartRemoveButton, UpdateBadge, UpdateButton,
@@ -49,6 +52,9 @@ from gui.animations import (
     SuccessFlash, RotatingIconButton, TextSpinnerLabel, PulseAnimator,
     OverlayContainer,
 )
+from gui.scripts_tab import ScriptsTab
+from gui.disk_map import DiskMap
+from gui.update_meter import UpdateMeter
 from gui.app_detail_dialog import AppDetailDialog
 from gui.layout_helpers import CardFrame, CountBadge, InfoBanner, SectionHeader, TabToolbar
 
@@ -57,15 +63,16 @@ class MainWindow(QMainWindow):
     """Dasturning asosiy oynasi."""
 
     _TAB_APPS = 0
-    _TAB_AUTOSTART = 1
-    _TAB_CLEANER = 2
-    _TAB_ERRORS = 3
+    _TAB_SCRIPTS = 1
+    _TAB_AUTOSTART = 2
+    _TAB_CLEANER = 3
+    _TAB_ERRORS = 4
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(tr("app.title"))
-        self.setMinimumSize(850, 600)
-        self.resize(1000, 700)
+        self.setMinimumSize(720, 540)
+        self.resize(1100, 720)
         self.setWindowIcon(
             QIcon.fromTheme("system-software-install", QIcon.fromTheme("applications-system"))
         )
@@ -79,28 +86,164 @@ class MainWindow(QMainWindow):
         self._scan_worker: ScanWorker | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
         self._update_worker: UpdateWorker | None = None
-        self._updating_apps: set[str] = set()  # app identifiers currently updating
-        self._removing_apps: set[str] = set()  # app identifiers currently removing
-        self._remove_worker: RemoveWorker | None = None
+        self._update_queue = []
+        self._queue_results = None
+        self._updating_apps: set[tuple[str, str]] = set()  # app identifiers currently updating
+        self._removing_apps: set[tuple[str, str]] = set()  # app identifiers currently removing
+        self._remove_worker: ActionWorker | None = None
         self._clean_worker: CleanWorker | None = None
         self._install_worker: InstallWorker | None = None
         self._install_dialog: QDialog | None = None
-        self._animate_update_check = True  # faqat dastur ishga tushganda
         self._last_boot_info: tuple[str, list[tuple[str, str]]] | None = None
 
+        self._clean_results: list[tuple[bool, str]] = []
+        self._update_check_failed = False
+        self._planning = False
+        self._plan_worker = None
+        self._archive_stage = None
+        self._close_pending = False
+        self._scan_pending = False
+        self._inventory_refresh_busy = False
+        self._refresh_indicator_active = False
+        self._missing_sources = set()
+        self._inventory_ready = False
+
         # UI
+        apply_palette()
         self._setup_ui()
+        self._refresh_icons()
         self.setStyleSheet(build_stylesheet())
         self.setFont(system_ui_font(10))
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
+        QShortcut(QKeySequence("F5"), self, activated=self._refresh_current_tab)
 
         # Animatsiya yordamchilari
         self._refresh_animator = RotatingIconButton(
             self._refresh_btn, tr("refresh"), tr("refresh.busy")
         )
+        self._tabs.currentChanged.connect(self._sync_refresh_button)
+        self._scripts.refresh_state_changed.connect(self._sync_refresh_button)
+        self._disk_tools = None
+        self._disk_timer = QTimer(self)
+        self._disk_timer.setSingleShot(True)
+        self._disk_timer.setInterval(200)
+        self._disk_timer.timeout.connect(self._refresh_disk)
+        self._scripts.inventory_scanned.connect(self._on_disk_scripts_ready)
+        self._sync_refresh_button()
         self._status_pulse: PulseAnimator | None = None
+
+        geometry = QSettings("Donegrow", "DebianAppManager").value("windowGeometry")
+        if geometry:
+            self.restoreGeometry(geometry)
 
         # Boshlang'ich skanerlash
         QTimer.singleShot(100, self._start_scan)
+
+    def closeEvent(self, event):
+        if self._planning or any(worker.isRunning() for worker in self.findChildren(QThread)):
+            event.ignore()
+            if not self._close_pending:
+                self._close_pending = True
+                self._status_bar.showMessage(tr("window.finishing"))
+                QTimer.singleShot(150, self._retry_close)
+            return
+        QSettings("Donegrow", "DebianAppManager").setValue("windowGeometry", self.saveGeometry())
+        super().closeEvent(event)
+
+    def _retry_close(self):
+        self._close_pending = False
+        self.close()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_navigation"):
+            wide = self.width() >= 1000
+            self._navigation.setVisible(wide)
+            self._tabs.tabBar().setVisible(not wide)
+
+    def _set_tab_title(self, index, title):
+        self._tabs.setTabText(index, title)
+        self._navigation.item(index).setText(title)
+
+    def _focus_search(self) -> None:
+        self._tabs.setCurrentIndex(self._TAB_APPS)
+        self._search_input.setFocus()
+        self._search_input.selectAll()
+
+    def _operation_busy(self, *, queue_step=False) -> bool:
+        workers = (self._install_worker, self._update_worker, self._remove_worker, self._clean_worker)
+        if (self._close_pending or self._planning or self._scripts.mutating
+                or (self._queue_results is not None and not queue_step)
+                or any(worker is not None and worker.isRunning() for worker in workers)):
+            QMessageBox.information(self, tr("operation.busy_title"), tr("operation.busy"))
+            return True
+        return False
+
+    def _confirm_action(self, title: str, details: str, action: str) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(details)
+        proceed = box.addButton(action, QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton(tr("operation.cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() == proceed
+
+    def _review_package_action(self, app: App, action: str, details: str, title: str, button: str, execute, *, on_skip=None) -> None:
+        """Review a fresh plan and refuse execution if its fingerprint changes."""
+        if self._operation_busy(queue_step=on_skip is not None):
+            if on_skip:
+                on_skip(tr("operation.busy"))
+            return
+        self._planning = True
+        self._status_bar.showMessage(tr("plan.building"))
+
+        def fail(message: str) -> None:
+            self._planning = False
+            self._status_bar.showMessage(message, 10000)
+            if on_skip:
+                on_skip(message)
+            else:
+                QMessageBox.warning(self, tr("error.title"), message)
+
+        def after_check(result) -> None:
+            plan, error = result
+            if error or plan is None or plan.error:
+                fail(tr("plan.failed", error=error or getattr(plan, "error", "")) + ("\n" + plan.summary if on_skip and plan and plan.summary else ""))
+                return
+            if (plan.source, plan.action, plan.identifier) != (app.source, action, app.identifier):
+                fail(tr("plan.changed"))
+                return
+            message = details + tr("plan.summary", summary=plan.summary)
+            if not plan.known:
+                message += "\n\n" + tr("plan.unknown")
+            if self._close_pending or not self._confirm_action(title, message, button):
+                self._planning = False
+                self._status_bar.showMessage(tr("ready"), 5000)
+                if on_skip:
+                    on_skip("")
+                return
+            original_fingerprint = plan.fingerprint
+            def after_recheck(result) -> None:
+                new_plan, new_error = result
+                if (new_error or new_plan is None or new_plan.error or
+                    (new_plan.source, new_plan.action, new_plan.identifier) != (app.source, action, app.identifier) or
+                    new_plan.fingerprint != original_fingerprint):
+                    fail(tr("plan.changed"))
+                    return
+                self._planning = False
+                if not self._close_pending:
+                    execute()
+            self._plan_worker = PackagePlanWorker(app.source, action, app.identifier, self)
+            self._plan_worker.result_ready.connect(after_recheck)
+            self._plan_worker.start()
+
+        self._plan_worker = PackagePlanWorker(app.source, action, app.identifier, self)
+        self._plan_worker.result_ready.connect(after_check)
+        self._plan_worker.start()
 
     # ── UI qurish ──────────────────────────────────────────────────────────
 
@@ -119,13 +262,21 @@ class MainWindow(QMainWindow):
         # Tab widget
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(16, 14, 16, 10)
+        content_layout.setContentsMargins(10, 5, 10, 5)
         content_layout.setSpacing(0)
 
         self._tabs = QTabWidget()
         self._tabs.setDocumentMode(True)
         content_layout.addWidget(self._tabs)
-        layout.addWidget(content, stretch=1)
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        self._navigation = QListWidget()
+        self._navigation.setObjectName("navigation")
+        self._navigation.setFixedWidth(196)
+        self._navigation.setAccessibleName(tr("navigation"))
+        body.addWidget(self._navigation)
+        body.addWidget(content, stretch=1)
+        layout.addLayout(body, stretch=1)
 
         # Tab 1: Dasturlar
         apps_tab = self._create_apps_tab()
@@ -135,7 +286,11 @@ class MainWindow(QMainWindow):
             tr("tabs.apps"),
         )
 
-        # Tab 2: Avtoishga tushish
+        # Tab 2: Skriptlar
+        self._scripts = ScriptsTab(self)
+        self._tabs.addTab(self._scripts, QIcon.fromTheme(TAB_ICONS["scripts"]), tr("scripts.title"))
+
+        # Tab 3: Avtoishga tushish
         autostart_tab = self._create_autostart_tab()
         self._tabs.addTab(
             autostart_tab,
@@ -143,7 +298,7 @@ class MainWindow(QMainWindow):
             tr("tabs.autostart"),
         )
 
-        # Tab 3: Tozalash
+        # Tab 4: Tozalash
         cleaner_tab = self._create_cleaner_tab()
         self._tabs.addTab(
             cleaner_tab,
@@ -151,13 +306,21 @@ class MainWindow(QMainWindow):
             tr("tabs.cleaner"),
         )
 
-        # Tab 4: Xatoliklar
+        # Tab 5: Xatoliklar
         errors_tab = self._create_errors_tab()
         self._tabs.addTab(
             errors_tab,
             QIcon.fromTheme(TAB_ICONS["errors"]),
             tr("tabs.errors"),
         )
+
+        for index in range(self._tabs.count()):
+            item = QListWidgetItem(self._tabs.tabIcon(index), self._tabs.tabText(index))
+            item.setSizeHint(QSize(160, 42))
+            self._navigation.addItem(item)
+        self._navigation.setCurrentRow(0)
+        self._navigation.currentRowChanged.connect(self._tabs.setCurrentIndex)
+        self._tabs.currentChanged.connect(self._navigation.setCurrentRow)
 
         # Status bar
         self._status_bar = QStatusBar()
@@ -168,11 +331,11 @@ class MainWindow(QMainWindow):
         """GNOME-style header bar — sarlavha va yangilash tugmasi."""
         header = QFrame()
         header.setObjectName("headerBar")
-        header.setFixedHeight(56)
+        header.setFixedHeight(46)
 
         layout = QHBoxLayout(header)
         layout.setContentsMargins(16, 8, 16, 8)
-        layout.setSpacing(12)
+        layout.setSpacing(5)
 
         # Ilova ikonkasi
         app_icon = QLabel()
@@ -200,7 +363,8 @@ class MainWindow(QMainWindow):
         title_col.addWidget(self._subtitle_label)
 
         layout.addLayout(title_col)
-        layout.addStretch()
+        self._disk_map = DiskMap(header)
+        layout.addWidget(self._disk_map, stretch=1)
 
         self._language_label = QLabel(tr("language.label"))
         self._language_label.setObjectName("appSubtitle")
@@ -229,24 +393,47 @@ class MainWindow(QMainWindow):
         self._refresh_btn.setObjectName("refreshBtn")
         self._refresh_btn.setIcon(QIcon.fromTheme(ACTION_ICONS["refresh"]))
         self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._refresh_btn.clicked.connect(self._start_scan)
+        self._refresh_btn.clicked.connect(self._refresh_current_tab)
         layout.addWidget(self._refresh_btn)
 
         return header
+
+    def _refresh_icons(self):
+        sp = QStyle.StandardPixmap
+        for index,key,fallback in (
+            (self._TAB_APPS,"apps",sp.SP_FileDialogListView),
+            (self._TAB_SCRIPTS,"scripts",sp.SP_FileIcon),
+            (self._TAB_AUTOSTART,"autostart",sp.SP_MediaPlay),
+            (self._TAB_CLEANER,"cleaner",sp.SP_TrashIcon),
+            (self._TAB_ERRORS,"errors",sp.SP_MessageBoxWarning),
+        ):
+            icon = interface_icon(TAB_ICONS[key], fallback)
+            self._tabs.setTabIcon(index, icon)
+            self._navigation.item(index).setIcon(icon)
+        for button, name, fallback in (
+            (self._refresh_btn, ACTION_ICONS["refresh"], sp.SP_BrowserReload),
+            (self._install_file_btn, ACTION_ICONS["install"], sp.SP_DialogOpenButton),
+            (self._start_clean_btn, ACTION_ICONS["remove"], sp.SP_TrashIcon),
+        ):
+            button.setIcon(interface_icon(name, fallback, foreground="#ffffff"))
+        self._clear_errors_btn.setIcon(interface_icon("edit-clear", sp.SP_DialogResetButton))
+        self._search_action.setIcon(interface_icon(ACTION_ICONS["search"], sp.SP_FileDialogContentsView))
 
     def _update_theme_toggle_icon(self) -> None:
         """Mavzu rejimiga qarab Quyosh/Oy ikonkasini va tooltipni yangilaydi."""
         from gui.theme import is_dark_mode
         if is_dark_mode():
             # Qorong'u bo'lsa Quyosh ikonka (yorug'ga o'tish uchun)
-            icon = QIcon.fromTheme("weather-clear-symbolic", QIcon.fromTheme("sunny"))
+            icon = interface_icon("weather-clear-symbolic")
             self._theme_toggle_btn.setIcon(icon)
-            self._theme_toggle_btn.setToolTip("Yorug' mavzuga o'tish")
+            self._theme_toggle_btn.setToolTip(tr("theme.to_light"))
+            self._theme_toggle_btn.setAccessibleName(tr("theme.to_light"))
         else:
             # Yorug' bo'lsa Oy ikonka (qorong'uga o'tish uchun)
-            icon = QIcon.fromTheme("weather-clear-night-symbolic", QIcon.fromTheme("night"))
+            icon = interface_icon("weather-clear-night-symbolic")
             self._theme_toggle_btn.setIcon(icon)
-            self._theme_toggle_btn.setToolTip("Qorong'u mavzuga o'tish")
+            self._theme_toggle_btn.setToolTip(tr("theme.to_dark"))
+            self._theme_toggle_btn.setAccessibleName(tr("theme.to_dark"))
 
     def _toggle_theme_mode(self) -> None:
         """Mavzuni foydalanuvchi tanlaganiga qarab almashtiradi."""
@@ -257,6 +444,9 @@ class MainWindow(QMainWindow):
         else:
             set_theme_mode("dark")
 
+        apply_palette()
+        self._refresh_icons()
+        self._clean_terminal.setStyleSheet(terminal_stylesheet())
         # Oyna va barcha widgetlar uslubini (stylesheet) yangilash
         self.setStyleSheet(build_stylesheet())
         self._update_theme_toggle_icon()
@@ -274,6 +464,10 @@ class MainWindow(QMainWindow):
         """Refresh visible UI text after the current language changes."""
         self.setWindowTitle(tr("app.title"))
 
+        self._update_theme_toggle_icon()
+        self._boot_toggle.setText(tr("boot.details"))
+        self._update_meter.refresh()
+        self._disk_map.translate()
         if hasattr(self, "_title_label"):
             self._title_label.setText(tr("app.title"))
         if hasattr(self, "_subtitle_label"):
@@ -281,10 +475,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_language_label"):
             self._language_label.setText(tr("language.label"))
         if hasattr(self, "_refresh_btn"):
-            self._refresh_btn.setText(f"  {tr('refresh')}")
+            self._refresh_animator.set_labels(tr("refresh"), tr("refresh.busy"))
+            self._sync_refresh_button()
 
         if hasattr(self, "_apps_header"):
             self._apps_header.set_text(tr("apps.header"), tr("apps.subtitle"))
+            self._updates_only.setText(tr("apps.updates_only"))
+            self._queue_update_btn.setText(tr("queue.title"))
         if hasattr(self, "_autostart_header"):
             self._autostart_header.set_text(tr("autostart.header"), tr("autostart.subtitle"))
         if hasattr(self, "_errors_header"):
@@ -300,16 +497,22 @@ class MainWindow(QMainWindow):
             ])
 
         if hasattr(self, "_tabs"):
-            self._tabs.setTabText(self._TAB_APPS, tr("tabs.apps"))
-            self._tabs.setTabText(self._TAB_AUTOSTART, tr("tabs.autostart"))
-            self._tabs.setTabText(self._TAB_CLEANER, tr("tabs.cleaner"))
-            self._tabs.setTabText(self._TAB_ERRORS, self._errors_tab_title())
+            count = sum(app.has_update for app in self._apps)
+            self._set_tab_title(self._TAB_APPS, tr("tabs.apps") + (f" ({count})" if count else ""))
+            self._set_tab_title(self._TAB_AUTOSTART, tr("tabs.autostart"))
+            self._set_tab_title(self._TAB_CLEANER, tr("tabs.cleaner"))
+            self._set_tab_title(self._TAB_ERRORS, self._errors_tab_title())
+            self._set_tab_title(self._tabs.indexOf(self._scripts), tr("scripts.title"))
+            self._scripts.translate()
 
         if hasattr(self, "_status_bar"):
             self._status_bar.showMessage(tr("ready"))
 
         if hasattr(self, "_search_input"):
             self._search_input.setPlaceholderText(tr("apps.search"))
+            self._search_input.setAccessibleName(tr("apps.search"))
+            self._navigation.setAccessibleName(tr("navigation"))
+            self._cleaner_options_title.setText(tr("cleaner.options"))
 
         if hasattr(self, "_source_filter"):
             current_source = self._source_filter.currentData()
@@ -334,6 +537,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_install_file_btn"):
             self._install_file_btn.setText(f"  {tr('apps.install_file')}")
         if hasattr(self, "_clear_errors_btn"):
+            self._copy_errors_btn.setText(tr("errors.copy"))
+            self._copy_errors_btn.setToolTip(tr("errors.copy_hint"))
+            self._copy_all_errors_btn.setText(tr("errors.copy_all"))
             self._clear_errors_btn.setText(f"  {tr('errors.clear')}")
         if hasattr(self, "_chk_apt_cache"):
             self._chk_apt_cache.setText(tr("cleaner.apt_cache"))
@@ -350,7 +556,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_cleaner_header"):
             self._cleaner_header.set_text(tr("cleaner.header"), tr("cleaner.subtitle"), tr("cleaner.info"))
             self._autostart_header.set_text(tr("autostart.header"), tr("autostart.subtitle"), tr("autostart.info"))
-        if hasattr(self, "_app_count_label") and self._apps:
+        if hasattr(self, "_app_count_label"):
             self._populate_apps_table()
         if hasattr(self, "_autostart_table") and self._autostart_entries:
             self._populate_autostart_table()
@@ -360,37 +566,52 @@ class MainWindow(QMainWindow):
 
     def _errors_tab_title(self) -> str:
         if self._errors:
-            return f"{tr('errors.header')} ({len(self._errors)})"
-        return tr("errors.header")
+            return f"{tr('tabs.errors')} ({len(self._errors)})"
+        return tr("tabs.errors")
 
     def _refresh_errors_tab_title(self) -> None:
         if hasattr(self, "_tabs"):
-            self._tabs.setTabText(self._TAB_ERRORS, self._errors_tab_title())
+            self._set_tab_title(self._TAB_ERRORS, self._errors_tab_title())
 
     def _create_apps_tab(self) -> QWidget:
         """Dasturlar tab'ini yaratadi."""
         c = colors()
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 14, 0, 0)
-        layout.setSpacing(12)
+        layout.setContentsMargins(0, 3, 0, 0)
+        layout.setSpacing(5)
 
         self._apps_header = SectionHeader(
             tr("apps.header"),
             tr("apps.subtitle"),
             "application-x-executable-symbolic",
         )
-        layout.addWidget(self._apps_header)
+        heading = QHBoxLayout()
+        heading.addWidget(self._apps_header, stretch=1)
+        self._updates_only = QCheckBox(tr("apps.updates_only"))
+        self._updates_only.toggled.connect(self._filter_apps)
+        heading.addWidget(self._updates_only)
+        self._queue_update_btn = QPushButton(tr("queue.title"))
+        self._queue_update_btn.setEnabled(False)
+        self._queue_update_btn.clicked.connect(self._choose_update_queue)
+        heading.addWidget(self._queue_update_btn)
+        layout.addLayout(heading)
 
         # Qidiruv va filtr satri
         toolbar = TabToolbar()
 
         self._search_input = QLineEdit()
+        self._search_input.setClearButtonEnabled(True)
         self._search_input.setPlaceholderText(tr("apps.search"))
-        self._search_input.addAction(
+        self._search_action = self._search_input.addAction(
             QIcon.fromTheme(ACTION_ICONS["search"]), QLineEdit.ActionPosition.LeadingPosition
         )
-        self._search_input.textChanged.connect(self._filter_apps)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(250)
+        self._search_timer.timeout.connect(self._filter_apps)
+        self._search_input.textChanged.connect(lambda: self._search_timer.start())
+        self._search_input.setAccessibleName(tr("apps.search"))
         toolbar.add_widget(self._search_input, stretch=1)
 
         self._source_filter = QComboBox()
@@ -431,8 +652,9 @@ class MainWindow(QMainWindow):
         self._apps_table.horizontalHeader().setSectionResizeMode(
             2, QHeaderView.ResizeMode.Fixed
         )
-        self._apps_table.setColumnWidth(1, 110)
-        self._apps_table.setColumnWidth(2, 110)
+        self._apps_table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._apps_table.setColumnWidth(1, 145)
+        self._apps_table.setColumnWidth(2, 130)
         self._apps_table.verticalHeader().setVisible(False)
         self._apps_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
@@ -444,6 +666,7 @@ class MainWindow(QMainWindow):
         self._apps_table.setIconSize(QSize(32, 32))
         self._apps_table.setShowGrid(False)
         self._apps_table.cellClicked.connect(self._on_app_cell_clicked)
+        self._apps_table.cellActivated.connect(self._on_app_cell_clicked)
 
         # Jadval + skanerlash overlay konteyneri
         self._scan_overlay = OperationOverlay()
@@ -454,16 +677,23 @@ class MainWindow(QMainWindow):
 
         table_card = CardFrame()
         table_card._layout.setContentsMargins(1, 1, 1, 1)
+        self._empty_apps = QLabel()
+        self._empty_apps.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_apps.setWordWrap(True)
+        self._empty_apps.hide()
+        table_card.add_widget(self._empty_apps, stretch=1)
         table_card.add_widget(self._table_container, stretch=1)
         layout.addWidget(table_card, stretch=1)
+        self._update_meter = UpdateMeter()
+        layout.addWidget(self._update_meter)
         return widget
 
     def _create_autostart_tab(self) -> QWidget:
         """Avtoishga tushish tab'ini yaratadi."""
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 14, 0, 0)
-        layout.setSpacing(12)
+        layout.setContentsMargins(0, 3, 0, 0)
+        layout.setSpacing(5)
 
         self._autostart_header = SectionHeader(
             tr("autostart.header"),
@@ -476,6 +706,11 @@ class MainWindow(QMainWindow):
         self._boot_info_label = QLabel(
             tr("boot.not_found")
         )
+        self._boot_toggle = QPushButton(tr("boot.details"))
+        self._boot_toggle.setCheckable(True)
+        self._boot_toggle.toggled.connect(self._boot_info_label.setVisible)
+        self._boot_info_label.hide()
+        layout.addWidget(self._boot_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
         self._boot_info_label.setWordWrap(True)
         self._boot_info_label.setStyleSheet("padding: 8px 12px; background-color: transparent;")
         layout.addWidget(self._boot_info_label)
@@ -511,11 +746,10 @@ class MainWindow(QMainWindow):
         self._autostart_card = CardFrame()
         self._autostart_card._layout.setContentsMargins(1, 1, 1, 1)
         self._autostart_card.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
         self._autostart_card.add_widget(self._autostart_table)
-        layout.addWidget(self._autostart_card)
-        layout.addStretch(1)
+        layout.addWidget(self._autostart_card, stretch=1)
         return widget
 
     def _create_cleaner_tab(self) -> QWidget:
@@ -523,8 +757,8 @@ class MainWindow(QMainWindow):
         c = colors()
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 14, 0, 0)
-        layout.setSpacing(12)
+        layout.setContentsMargins(0, 3, 0, 0)
+        layout.setSpacing(5)
 
         self._cleaner_header = SectionHeader(
             tr("cleaner.header"),
@@ -536,31 +770,34 @@ class MainWindow(QMainWindow):
 
         options_card = CardFrame()
         options_layout = options_card._layout
-        options_layout.setContentsMargins(16, 14, 16, 14)
-        options_layout.setSpacing(6)
+        options_layout.setContentsMargins(10, 5, 10, 5)
+        options_layout.setSpacing(2)
         self._cleaner_options_title = QLabel(tr("cleaner.options"))
         self._cleaner_options_title.setObjectName("sectionTitle")
         options_layout.addWidget(self._cleaner_options_title)
+        choices = QGridLayout()
+        choices.setVerticalSpacing(1)
+        options_layout.addLayout(choices)
 
         self._chk_apt_cache = QCheckBox(tr("cleaner.apt_cache"))
-        self._chk_apt_cache.setChecked(True)
-        options_layout.addWidget(self._chk_apt_cache)
+        self._chk_apt_cache.setChecked(False)
+        choices.addWidget(self._chk_apt_cache, 0, 0)
 
         self._chk_apt_autoremove = QCheckBox(tr("cleaner.autoremove"))
-        self._chk_apt_autoremove.setChecked(True)
-        options_layout.addWidget(self._chk_apt_autoremove)
+        self._chk_apt_autoremove.setChecked(False)
+        choices.addWidget(self._chk_apt_autoremove, 0, 1)
 
         self._chk_apt_leftovers = QCheckBox(tr("cleaner.leftovers"))
-        self._chk_apt_leftovers.setChecked(True)
-        options_layout.addWidget(self._chk_apt_leftovers)
+        self._chk_apt_leftovers.setChecked(False)
+        choices.addWidget(self._chk_apt_leftovers, 1, 0)
 
         self._chk_flatpak = QCheckBox(tr("cleaner.flatpak"))
-        self._chk_flatpak.setChecked(True)
-        options_layout.addWidget(self._chk_flatpak)
+        self._chk_flatpak.setChecked(False)
+        choices.addWidget(self._chk_flatpak, 1, 1)
 
         self._chk_journal = QCheckBox(tr("cleaner.journal"))
-        self._chk_journal.setChecked(True)
-        options_layout.addWidget(self._chk_journal)
+        self._chk_journal.setChecked(False)
+        choices.addWidget(self._chk_journal, 2, 0)
 
         layout.addWidget(options_card)
 
@@ -580,10 +817,11 @@ class MainWindow(QMainWindow):
         layout.addLayout(btn_layout)
 
         self._clean_terminal = QTextEdit()
+        self._clean_terminal.document().setMaximumBlockCount(1000)
         self._clean_terminal.setObjectName("terminal")
         self._clean_terminal.setReadOnly(True)
         self._clean_terminal.setStyleSheet(terminal_stylesheet())
-        self._clean_terminal.setMinimumHeight(170)
+        self._clean_terminal.setMinimumHeight(90)
         terminal_card = CardFrame()
         terminal_card._layout.setContentsMargins(1, 1, 1, 1)
         terminal_card.add_widget(self._clean_terminal, stretch=1)
@@ -596,8 +834,8 @@ class MainWindow(QMainWindow):
         c = colors()
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 14, 0, 0)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 3, 0, 0)
+        layout.setSpacing(5)
 
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
@@ -609,6 +847,17 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(self._errors_header)
         header_layout.addStretch()
 
+        self._copy_errors_btn = QPushButton(tr("errors.copy"))
+        self._copy_errors_btn.setToolTip(tr("errors.copy_hint"))
+        self._copy_errors_btn.setEnabled(False)
+        self._copy_errors_btn.clicked.connect(self._copy_errors)
+        header_layout.addWidget(self._copy_errors_btn)
+
+        self._copy_all_errors_btn = QPushButton(tr("errors.copy_all"))
+        self._copy_all_errors_btn.setEnabled(False)
+        self._copy_all_errors_btn.clicked.connect(lambda: self._copy_errors(copy_all=True))
+        header_layout.addWidget(self._copy_all_errors_btn)
+
         self._clear_errors_btn = QPushButton(f"  {tr('errors.clear')}")
         self._clear_errors_btn.setIcon(QIcon.fromTheme("edit-clear"))
         self._clear_errors_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -618,7 +867,13 @@ class MainWindow(QMainWindow):
         layout.addLayout(header_layout)
 
         self._errors_list = QListWidget()
-        self._errors_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self._errors_list.setObjectName("errorList")
+        self._errors_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        shortcut = QShortcut(QKeySequence.StandardKey.Copy, self._errors_list)
+        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        shortcut.activated.connect(self._copy_errors)
+        self._errors_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._errors_list.customContextMenuRequested.connect(self._show_errors_menu)
         list_card = CardFrame()
         list_card._layout.setContentsMargins(1, 1, 1, 1)
         list_card.add_widget(self._errors_list, stretch=1)
@@ -628,12 +883,37 @@ class MainWindow(QMainWindow):
 
     # ── Skanerlash ─────────────────────────────────────────────────────────
 
+    def _refresh_current_tab(self, *_):
+        if self._close_pending:
+            return
+        if self._tabs.currentWidget() is self._scripts:
+            if self._scripts.can_reload():
+                self._scripts.reload()
+        else:
+            self._start_scan()
+
+    def _sync_refresh_button(self, *_):
+        scripts_active = self._tabs.currentWidget() is self._scripts
+        self._refresh_btn.setToolTip(tr("scripts.refresh_hint" if scripts_active else "refresh"))
+        busy = (not self._scripts.can_reload()) if scripts_active else self._inventory_refresh_busy
+        if busy!=self._refresh_indicator_active:
+            self._refresh_indicator_active=busy
+            if busy:
+                self._refresh_animator.start()
+            else:
+                self._refresh_animator.stop()
+
     def _start_scan(self) -> None:
         """Background'da skanerlashni boshlaydi."""
-        if self._scan_worker and self._scan_worker.isRunning():
+        if self._close_pending:
+            return
+        if any(w and w.isRunning() for w in (self._scan_worker, self._update_check_worker)):
+            self._scan_pending = True
             return
 
-        self._refresh_animator.start()
+        self._scan_pending = False
+        self._inventory_refresh_busy = True
+        self._sync_refresh_button()
         self._scan_overlay.show_operation(
             tr("scan.operation"),
             tr("scan.sub"),
@@ -651,8 +931,20 @@ class MainWindow(QMainWindow):
 
     def _on_apps_ready(self, apps: list[App]) -> None:
         """Dasturlar ro'yxati tayyor bo'lganda chaqiriladi."""
+        self._inventory_ready = True
         self._apps = apps
+        self._disk_tools = None
+        self._disk_timer.start()
+        self._scripts.invalidate(apps)
         self._populate_apps_table()
+
+    def _on_disk_scripts_ready(self):
+        self._disk_tools = tuple(self._scripts.tools.values())
+        self._disk_timer.start()
+
+    def _refresh_disk(self):
+        if not self._close_pending and self.isVisible():
+            self._disk_map.refresh(self._apps, self._scripts.projects, tools=self._disk_tools)
 
     def _on_autostart_ready(self, entries: list) -> None:
         """Avtoishga tushish ro'yxati tayyor bo'lganda chaqiriladi."""
@@ -661,6 +953,7 @@ class MainWindow(QMainWindow):
         
     def _on_boot_info_ready(self, boot_info: tuple[str, list[tuple[str, str]]]) -> None:
         """Tizim yuklanish vaqti tayyor bo'lganda chaqiriladi."""
+        self._last_boot_info = boot_info
         overall, top = boot_info
         
         lines = [
@@ -669,71 +962,82 @@ class MainWindow(QMainWindow):
         ]
         if top:
             for srv, time_str in top:
-                lines.append(f" • <b>{srv}</b> — {time_str}")
+                lines.append(f" • {srv} — {time_str}")
         else:
             lines.append(tr("boot.not_found"))
 
-        self._boot_info_label.setText("<br/>".join(lines))
+        self._boot_info_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._boot_info_label.setText("\n".join(lines))
 
     def _on_scan_error(self, message: str) -> None:
         """Skanerlashda xatolik bo'lganda chaqiriladi."""
         self._status_bar.showMessage(f"⚠️  {message}", 5000)
         self._add_error(tr("scan.error", message=message))
 
-    def _start_update_check(self, *, animated: bool = False) -> None:
-        if animated:
-            self._status_bar.showMessage(tr("updates.checking"))
-            self._scan_overlay.show_operation(
-                tr("updates.checking"),
-                tr("updates.checking_sub"),
-                color=colors()["success"],
-            )
+    def _start_update_check(self) -> None:
+        self._update_check_failed = False
         self._update_check_worker = UpdateCheckWorker(self)
-        self._update_check_worker.updates_ready.connect(
-            lambda updates: self._on_updates_ready(updates, animated=animated)
-        )
+        self._missing_sources.clear()
+        self._update_check_worker.source_missing.connect(self._source_missing)
+        self._update_check_worker.check_failed.connect(self._on_update_check_failed)
+        self._update_check_worker.updates_ready.connect(self._on_updates_ready)
+        self._update_check_worker.finished.connect(self._check_scan_pending)
         self._update_check_worker.start()
 
-    def _on_updates_ready(self, updates: dict, *, animated: bool = False) -> None:
+    def _check_scan_pending(self):
+        self._inventory_refresh_busy = False
+        self._sync_refresh_button()
+        if self._scan_pending:
+            self._start_scan()
+
+    def _source_missing(self, source):
+        self._missing_sources.add(source)
+        if any(app.source == source for app in self._apps):
+            self._on_update_check_failed(tr("source.unavailable", source=source))
+
+    def _on_update_check_failed(self, message: str) -> None:
+        self._update_check_failed = True
+        self._add_error(tr("updates.failed_check", message=message))
+
+    def _on_updates_ready(self, updates: dict) -> None:
         count = 0
         for app in self._apps:
-            if app.identifier in updates:
-                app.has_update = True
-                app.new_version = updates[app.identifier]
+            key = (app.source, app.identifier)
+            app.has_update = key in updates
+            info = updates.get(key, "")
+            app.new_version, app.update_size = info if isinstance(info, tuple) else (info, "")
+            if app.has_update:
                 count += 1
         self._pulse_status_bar(False)
         self._populate_apps_table()
 
+        self._queue_update_btn.setEnabled(self._queue_results is None and bool(self._queue_candidates()))
         # Tab sarlavhasiga yangilanishlar sonini qo'shish
         if count > 0:
-            self._tabs.setTabText(self._TAB_APPS, f"{tr('tabs.apps')} ({count})")
+            self._set_tab_title(self._TAB_APPS, f"{tr('tabs.apps')} ({count})")
         else:
-            self._tabs.setTabText(self._TAB_APPS, tr("tabs.apps"))
+            self._set_tab_title(self._TAB_APPS, tr("tabs.apps"))
 
-        if animated:
-            self._scan_overlay.hide_operation()
-            if count > 0:
-                self._status_bar.showMessage(tr("updates.available_icon", count=count), 5000)
-            else:
-                self._status_bar.showMessage(tr("updates.all_current"), 5000)
-            self._success_flash.flash()
-            self._animate_update_check = False
+        if self._close_pending:
+            return
+        if self._update_check_failed:
+            self._status_bar.showMessage(tr("updates.failed_status"), 8000)
         elif count > 0:
-            self._status_bar.showMessage(f"{count} ta dastur uchun yangilanish mavjud", 5000)
+            self._status_bar.showMessage(tr("updates.available_icon", count=count), 5000)
+        else:
+            self._status_bar.showMessage(tr("updates.all_current"), 5000)
 
     def _on_scan_finished(self) -> None:
         """Skanerlash tugaganda chaqiriladi."""
-        self._refresh_animator.stop()
+        if self._close_pending:
+            return
         total = len(self._apps)
-        animated = self._animate_update_check
-
-        if animated:
-            self._start_update_check(animated=True)
-        else:
-            self._scan_overlay.hide_operation()
-            self._pulse_status_bar(False)
-            self._status_bar.showMessage(tr("scan.found", total=total), 5000)
-            self._start_update_check(animated=False)
+        self._scan_overlay.hide_operation()
+        if not self._inventory_ready:
+            self._disk_timer.start()
+        self._pulse_status_bar(False)
+        self._status_bar.showMessage(tr("scan.found", total=total) + " · " + tr("updates.checking"))
+        self._start_update_check()
 
     def _load_icon(self, icon_name: str) -> QIcon:
         """Belgilangan nom yoki yo'l bo'yicha ikonkani yuklaydi."""
@@ -752,8 +1056,10 @@ class MainWindow(QMainWindow):
 
         filtered: list[App] = []
         for app in self._apps:
+            if self._updates_only.isChecked() and not app.has_update:
+                continue
             # Qidiruv filtri
-            if search_text and search_text not in app.name.lower():
+            if search_text and search_text not in app.name.lower() and search_text not in app.identifier.lower():
                 continue
             # Manba filtri
             if source_filter is not None:
@@ -761,6 +1067,16 @@ class MainWindow(QMainWindow):
                     continue
             filtered.append(app)
 
+        empty = self._inventory_ready and not filtered
+        if self._updates_only.isChecked():
+            self._empty_apps.setText(tr("apps.no_updates_match"))
+        elif source_filter in self._missing_sources:
+            self._empty_apps.setText(tr("source.unavailable", source=source_filter))
+        else:
+            self._empty_apps.setText(tr("apps.no_match" if self._apps else "apps.empty"))
+        self._empty_apps.setVisible(empty)
+        self._table_container.setVisible(not empty)
+        self._apps_table.clearContents()
         self._apps_table.setRowCount(len(filtered))
 
         for row, app in enumerate(filtered):
@@ -772,6 +1088,7 @@ class MainWindow(QMainWindow):
                 version=app.version,
                 size=app.size,
                 date=app.date,
+                subtitle=(tr("meter.size", size=app.update_size or tr("unknown")) if app.has_update else ""),
             )
             # Yangilanish bor bo'lsa tooltip qo'shish
             if app.has_update and app.new_version:
@@ -786,18 +1103,19 @@ class MainWindow(QMainWindow):
             name_item = QTableWidgetItem("")
             name_item.setData(Qt.ItemDataRole.UserRole, app)
             self._apps_table.setItem(row, 0, name_item)
+            name_item.setToolTip(app.name + "\n" + app.identifier)
             self._apps_table.setCellWidget(row, 0, info_widget)
 
             # Manba badge
             badge_widgets: list[QWidget] = [SourceBadge(app.source)]
             if app.has_update:
                 badge_widgets.append(UpdateBadge(app.new_version))
-            self._apps_table.setCellWidget(row, 1, self._row_widget(badge_widgets))
+            self._apps_table.setCellWidget(row, 1, self._col_widget(badge_widgets))
 
             # Amallar
             action_widgets: list[QWidget] = []
 
-            if app.identifier in self._removing_apps:
+            if (app.source, app.identifier) in self._removing_apps:
                 badge = OperationBadge("remove")
                 action_widgets.append(badge)
                 self._apps_table.setCellWidget(
@@ -806,7 +1124,7 @@ class MainWindow(QMainWindow):
                 self._apps_table.setRowHeight(row, 60)
                 red_brush = QColor(colors()["danger_bg"])
                 name_item.setBackground(red_brush)
-                info_widget.setStyleSheet("background-color: #fce8e6;")
+                info_widget.setStyleSheet(f"background-color: {colors()['danger_bg']};")
                 dummy1 = QTableWidgetItem()
                 dummy1.setBackground(red_brush)
                 self._apps_table.setItem(row, 1, dummy1)
@@ -814,18 +1132,16 @@ class MainWindow(QMainWindow):
                 dummy2.setBackground(red_brush)
                 self._apps_table.setItem(row, 2, dummy2)
                 continue
-            elif app.identifier in self._updating_apps:
-                prog = AnimatedProgressBar("update")
-                prog.setFixedSize(110, 22)
-                action_widgets.append(prog)
+            elif (app.source, app.identifier) in self._updating_apps:
+                action_widgets.append(QLabel(tr("progress.update")))
             else:
                 if app.has_update:
                     upd_btn = UpdateButton()
                     upd_btn.clicked.connect(partial(self._on_update_app, app))
                     action_widgets.append(upd_btn)
                 
-                btn = RemoveButton()
-                btn.clicked.connect(partial(self._on_remove_app, app))
+                btn = QPushButton(tr("apps.details"))
+                btn.clicked.connect(lambda checked=False, r=row: self._on_app_cell_clicked(r, 0))
                 action_widgets.append(btn)
                 
             if app.has_update:
@@ -833,7 +1149,7 @@ class MainWindow(QMainWindow):
                 self._apps_table.setRowHeight(row, 80)
                 green_brush = QColor(colors()["success_bg"])
                 name_item.setBackground(green_brush)
-                info_widget.setStyleSheet("background-color: #f0fdf4;")
+
                 # Qolgan ustunlar uchun dummy item qo'shib fonini bo'yash
                 dummy1 = QTableWidgetItem()
                 dummy1.setBackground(green_brush)
@@ -852,6 +1168,7 @@ class MainWindow(QMainWindow):
             self._app_count_label.setText(tr("apps.count", total=total))
         else:
             self._app_count_label.setText(f"{shown} / {total}")
+        self._app_count_label.setMinimumWidth(self._app_count_label.sizeHint().width())
 
     def _filter_apps(self) -> None:
         """Qidiruv yoki filtr o'zgarganda jadvalini qayta to'ldiradi."""
@@ -873,6 +1190,7 @@ class MainWindow(QMainWindow):
         dialog.remove_requested.connect(lambda: self._on_remove_app(app, dialog))
         dialog.update_requested.connect(lambda: self._on_update_app(app, dialog))
         dialog.exec()
+        dialog.deleteLater()
 
     # ── Avtoishga tushish jadvali ──────────────────────────────────────────
 
@@ -892,7 +1210,7 @@ class MainWindow(QMainWindow):
             info_widget = AppInfoWidget(
                 name=name_text,
                 icon=icon,
-                version=entry.boot_time if entry.boot_time else tr("autostart.boot_unknown"),
+                subtitle=entry.boot_time or tr("autostart.boot_unknown"),
                 size="",
                 date="",
             )
@@ -922,20 +1240,16 @@ class MainWindow(QMainWindow):
 
             self._autostart_table.setRowHeight(row, 60)
 
-        # Bo'sh jadval butun tabni egallab olmasin. 7 tadan ko'p yozuvda
-        # jadval o'zida scroll qiladi, kam yozuvlarda esa kontentga mos qoladi.
-        visible_rows = min(max(len(entries), 1), 7)
-        header_height = self._autostart_table.horizontalHeader().height() or 38
-        table_height = header_height + visible_rows * 60 + 2
-        self._autostart_table.setFixedHeight(table_height)
-        self._autostart_card.setFixedHeight(table_height + 2)
-
     # ── Amallar ────────────────────────────────────────────────────────────
 
 
     def _launch_app(self, app: App) -> None:
         """Dasturni ishga tushiradi."""
-        success, message = launch_app(app)
+        worker = ActionWorker(launch_app, app, self)
+        worker.finished.connect(partial(self._on_launch_finished, app))
+        worker.start()
+
+    def _on_launch_finished(self, app, success, message):
         if success:
             self._status_bar.showMessage(tr("launch.success", name=app.name), 3000)
         else:
@@ -945,10 +1259,93 @@ class MainWindow(QMainWindow):
                 tr("launch.failed", name=app.name, message=message),
             )
 
-    def _on_update_app(self, app: App, source_dialog: AppDetailDialog | None = None) -> None:
-        if app.identifier in self._updating_apps:
+    def _queue_candidates(self):
+        return list({(app.source, app.identifier): app for app in self._apps
+                     if app.has_update and app.source in {"apt", "snap", "flatpak"}}.values())
+
+    def _choose_update_queue(self):
+        if self._operation_busy():
             return
-        
+        apps = self._queue_candidates()
+        if not apps:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("queue.title"))
+        dialog.resize(500, 390)
+        layout = QVBoxLayout(dialog)
+        info = QLabel(tr("queue.instructions"))
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        choices = QListWidget()
+        for app in apps:
+            item = QListWidgetItem(f"{app.name} · {app.source.upper()} · {app.new_version}", choices)
+            item.setCheckState(Qt.CheckState.Checked)
+        layout.addWidget(choices)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        start = buttons.addButton(tr("queue.start"), QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def selected():
+            return [app for index, app in enumerate(apps)
+                    if choices.item(index).checkState() == Qt.CheckState.Checked]
+
+        choices.itemChanged.connect(lambda: start.setEnabled(bool(selected())))
+        if dialog.exec():
+            self._start_update_queue(selected())
+        dialog.deleteLater()
+
+    def _start_update_queue(self, apps):
+        if not apps or self._queue_results is not None:
+            return
+        self._update_queue = list(apps)
+        self._queue_results = dict(updated=0, failed=0, skipped=0)
+        self._queue_update_btn.setEnabled(False)
+        self._advance_update_queue()
+
+    def _advance_update_queue(self):
+        if self._queue_results is None:
+            return
+        if self._close_pending:
+            self._update_queue.clear()
+            self._queue_results = None
+            return
+        if self._update_worker and self._update_worker.isRunning():
+            QTimer.singleShot(25, self._advance_update_queue)
+            return
+        if not self._update_queue:
+            counts = self._queue_results
+            self._queue_results = None
+            self._queue_update_btn.setEnabled(bool(self._queue_candidates()))
+            if counts["updated"] or counts["failed"]:
+                self._start_scan()
+            self._status_bar.showMessage(tr("queue.result", **counts), 15000)
+            return
+        app = self._update_queue.pop(0)
+
+        def skipped(detail):
+            category = "failed" if detail else "skipped"
+            self._queue_results[category] += 1
+            if detail:
+                self._add_error(tr("update.error_log", name=app.name, source=app.source) + "\n" + detail)
+            QTimer.singleShot(0, self._advance_update_queue)
+
+        self._review_package_action(
+            app, "update", self._update_details(app), tr("update.confirm_title"), tr("update.confirm_button"),
+            lambda: self._execute_update(app), on_skip=skipped)
+
+    def _update_details(self, app):
+        return tr("update.confirm_details", name=app.name, source=app.source.upper(), identifier=app.identifier,
+                  current=app.version or tr("unknown"), new=app.new_version or tr("unknown"))
+
+    def _on_update_app(self, app: App, source_dialog: AppDetailDialog | None = None) -> None:
+        if (app.source, app.identifier) in self._updating_apps:
+            return
+        details = self._update_details(app)
+        self._review_package_action(app, "update", details, tr("update.confirm_title"), tr("update.confirm_button"), lambda: self._execute_update(app, source_dialog))
+
+    def _execute_update(self, app: App, source_dialog: AppDetailDialog | None = None) -> None:
         # update funksiyasini topish
         from typing import Callable
         update_func: Callable[[str], bool] | None = None
@@ -962,13 +1359,14 @@ class MainWindow(QMainWindow):
             self._status_bar.showMessage(tr("update.unsupported", source=app.source.upper()), 5000)
             return
 
-        self._updating_apps.add(app.identifier)
+        self._update_meter.start(app.name)
+        self._updating_apps.add((app.source, app.identifier))
         self._populate_apps_table()
         self._status_bar.showMessage(tr("update.running", name=app.name))
         self._pulse_status_bar(True)
 
-        if source_dialog:
-            source_dialog.start_operation("update", f"«{app.name}» yangilanmoqda...")
+        if source_dialog is not None and isValid(source_dialog):
+            source_dialog.start_operation("update", tr("update.running", name=app.name))
 
         self._update_worker = UpdateWorker(update_func, app.identifier, app.source, self)
         self._update_worker.finished.connect(
@@ -980,59 +1378,52 @@ class MainWindow(QMainWindow):
         self._update_worker.start()
 
     def _on_update_progress(
-        self, app: App, source_dialog: AppDetailDialog | None, progress_text: str
+        self, app, source_dialog, phase, percent
     ) -> None:
-        """Yangilanish jarayonidagi real vaqt progressini progress bar va status barda ko'rsatish."""
-        self._status_bar.showMessage(tr("update.running", name=app.name) + f" - {progress_text}")
-        if source_dialog:
-            source_dialog.update_progress_text(progress_text)
+        self._update_meter.record(phase, percent)
+        if source_dialog is not None and isValid(source_dialog):
+            source_dialog.update_meter.record(phase, percent)
 
     def _on_update_finished(
-        self, app: App, source_dialog: AppDetailDialog | None, success: bool
+        self, app: App, source_dialog: AppDetailDialog | None, success: bool, detail: str = ""
     ) -> None:
-        self._updating_apps.discard(app.identifier)
+        self._update_meter.finish(success, detail)
+        self._updating_apps.discard((app.source, app.identifier))
         self._pulse_status_bar(False)
         if success:
             app.has_update = False
             app.new_version = ""
             msg = tr("update.success", name=app.name)
+            if detail:
+                msg = tr("queue.partial", name=app.name)
+                self._add_error(msg + "\n" + detail)
             self._status_bar.showMessage(f"✓ {msg}", 5000)
             self._success_flash.flash()
         else:
             msg = tr("update.failed", name=app.name)
             self._status_bar.showMessage(f"✗ {msg}", 5000)
-            self._add_error(tr("update.error_log", name=app.name, source=app.source))
-        if source_dialog:
+            self._add_error(tr("update.error_log", name=app.name, source=app.source) + "\n" + detail)
+        if self._queue_results is not None:
+            self._queue_results["updated" if success else "failed"] += 1
+            QTimer.singleShot(0, self._advance_update_queue)
+        elif success:
+            self._start_scan()
+        if source_dialog is not None and isValid(source_dialog):
             source_dialog.finish_operation(success, msg)
         self._populate_apps_table()
 
     def _on_remove_app(self, app: App, source_dialog: AppDetailDialog | None = None) -> None:
-        """Dasturni o'chirish tugmasi bosilganda."""
-        # Tasdiqlash dialogi
-        reply = QMessageBox.question(
-            self,
-            tr("remove.title"),
-            tr("remove.question", name=app.name, source=app.source.upper(), identifier=app.identifier),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        if self._operation_busy():
             return
-
-        # Qo'lda o'rnatilgan dastur uchun binary haqida so'rash
+        details = tr("remove.confirm_details", name=app.name, source=app.source.upper(), identifier=app.identifier)
         if app.source == "manual":
-            binary = get_manual_app_binary(app.desktop_path)
-            if binary:
-                bin_reply = QMessageBox.question(
-                    self,
-                    tr("remove.binary_title"),
-                    tr("remove.binary_question", binary=binary),
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                if bin_reply == QMessageBox.StandardButton.Yes:
-                    self._remove_binary_file(binary)
+            details += "\n\n" + tr("remove.manual_warning")
+        if app.source in ("apt", "snap", "flatpak"):
+            self._review_package_action(app, "remove", details, tr("remove.confirm_title"), tr("remove.confirm_button"), lambda: self._execute_remove(app, source_dialog))
+        elif self._confirm_action(tr("remove.confirm_title"), details, tr("remove.confirm_button")):
+            self._execute_remove(app, source_dialog)
 
+    def _execute_remove(self, app: App, source_dialog: AppDetailDialog | None = None) -> None:
         # Manba bo'yicha o'chirish funksiyasini aniqlash
         if app.source == "appimage":
             from core.appimage_manager import remove_appimage, AppImageApp
@@ -1046,13 +1437,13 @@ class MainWindow(QMainWindow):
             def _remove_wrapper(identifier):
                 return remove_appimage(appimage_app)
 
-            self._removing_apps.add(app.identifier)
+            self._removing_apps.add((app.source, app.identifier))
             self._populate_apps_table()
             self._status_bar.showMessage(tr("remove.running", name=app.name))
             self._pulse_status_bar(True)
-            if source_dialog:
-                source_dialog.start_operation("remove", f"«{app.name}» o'chirilmoqda...")
-            self._remove_worker = RemoveWorker(_remove_wrapper, app.identifier, self)
+            if source_dialog is not None and isValid(source_dialog):
+                source_dialog.start_operation("remove", tr("remove.running", name=app.name))
+            self._remove_worker = ActionWorker(_remove_wrapper, app.identifier, self)
             self._remove_worker.finished.connect(
                 partial(self._on_remove_finished, app, source_dialog)
             )
@@ -1071,13 +1462,13 @@ class MainWindow(QMainWindow):
             return
 
         # Background thread'da o'chirish
-        self._removing_apps.add(app.identifier)
+        self._removing_apps.add((app.source, app.identifier))
         self._populate_apps_table()
-        self._status_bar.showMessage(f"🗑️ «{app.name}» o'chirilmoqda...")
+        self._status_bar.showMessage(tr("remove.running", name=app.name))
         self._pulse_status_bar(True)
-        if source_dialog:
-            source_dialog.start_operation("remove", f"«{app.name}» o'chirilmoqda...")
-        self._remove_worker = RemoveWorker(func, app.identifier, self)
+        if source_dialog is not None and isValid(source_dialog):
+            source_dialog.start_operation("remove", tr("remove.running", name=app.name))
+        self._remove_worker = ActionWorker(func, app.identifier, self)
         self._remove_worker.finished.connect(
             partial(self._on_remove_finished, app, source_dialog)
         )
@@ -1091,19 +1482,19 @@ class MainWindow(QMainWindow):
         message: str,
     ) -> None:
         """O'chirish tugaganda chaqiriladi."""
-        self._removing_apps.discard(app.identifier)
+        self._removing_apps.discard((app.source, app.identifier))
         self._pulse_status_bar(False)
         if success:
             self._status_bar.showMessage(f"✓  {message}", 5000)
             self._success_flash.flash()
-            if source_dialog:
+            if source_dialog is not None and isValid(source_dialog):
                 source_dialog.finish_operation(True, message, auto_close=True)
             QTimer.singleShot(500, self._start_scan)
         else:
             self._populate_apps_table()
             self._status_bar.showMessage(f"⚠️  {message}", 8000)
             self._add_error(tr("remove.error_log", name=app.name, message=message))
-            if source_dialog:
+            if source_dialog is not None and isValid(source_dialog):
                 source_dialog.finish_operation(False, message)
             else:
                 QMessageBox.warning(
@@ -1111,31 +1502,6 @@ class MainWindow(QMainWindow):
                     tr("remove.error_title"),
                     tr("remove.failed", name=app.name, message=message),
                 )
-
-    def _remove_binary_file(self, binary_path: str) -> None:
-        """Binary faylni o'chiradi (qo'lda o'rnatilgan dasturlar uchun)."""
-        import os
-        try:
-            if os.path.isfile(binary_path):
-                os.remove(binary_path)
-                self._status_bar.showMessage(
-                    f"✓  Binary fayl o'chirildi: {binary_path}", 5000
-                )
-        except PermissionError:
-            import subprocess
-            try:
-                result = subprocess.run(
-                    ["pkexec", "rm", binary_path],
-                    capture_output=True, text=True, timeout=30,
-                )
-                if result.returncode == 0:
-                    self._status_bar.showMessage(
-                        f"✓  Binary fayl o'chirildi: {binary_path}", 5000
-                    )
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                pass
-        except OSError:
-            pass
 
     # ── Fayldan o'rnatish ─────────────────────────────────────────────────
 
@@ -1152,19 +1518,13 @@ class MainWindow(QMainWindow):
         if not file_path:
             return
 
-        self._show_install_dialog(os.path.basename(file_path))
-        self._install_file_btn.setEnabled(False)
-
-        self._install_worker = InstallWorker(file_path, self)
-        self._install_worker.progress.connect(self._on_install_progress)
-        self._install_worker.terminal_output.connect(self._on_install_terminal_output)
-        self._install_worker.finished.connect(self._on_install_finished)
-        self._install_worker.start()
+        self._handle_dropped_file(file_path)
 
     def _show_install_dialog(self, filename: str) -> None:
         """O'rnatish jarayonini ko'rsatadigan dialog oynasini ochadi."""
         if self._install_dialog:
             self._install_dialog.close()
+            self._install_dialog.deleteLater()
 
         dialog = QDialog(self)
         dialog.setWindowTitle(tr("install.dialog_title"))
@@ -1172,9 +1532,10 @@ class MainWindow(QMainWindow):
         dialog.setModal(False)
 
         layout = QVBoxLayout(dialog)
-        layout.setSpacing(10)
+        layout.setSpacing(5)
 
         title = QLabel(filename)
+        title.setTextFormat(Qt.TextFormat.PlainText)
         title.setFont(system_ui_font(13, bold=True))
         title.setStyleSheet(f"color: {colors()['text']};")
         layout.addWidget(title)
@@ -1191,6 +1552,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._install_progress_bar)
 
         self._install_terminal = QTextEdit()
+        self._install_terminal.document().setMaximumBlockCount(1000)
         self._install_terminal.setObjectName("terminal")
         self._install_terminal.setReadOnly(True)
         self._install_terminal.setStyleSheet(terminal_stylesheet())
@@ -1221,6 +1583,7 @@ class MainWindow(QMainWindow):
 
     def _on_install_finished(self, success: bool, message: str) -> None:
         """Fayldan o'rnatish tugaganda."""
+        self._clear_archive_stage()
         self._install_file_btn.setEnabled(True)
 
         if hasattr(self, "_install_progress_bar"):
@@ -1270,8 +1633,8 @@ class MainWindow(QMainWindow):
             entry.enabled = checked
         else:
             self._status_bar.showMessage(f"⚠️  {message}", 5000)
-            # Checkboxni asl holatiga qaytarish
-            QTimer.singleShot(100, lambda: self._start_scan())
+            self._add_error(message)
+        self._populate_autostart_table()
 
     def _on_remove_autostart(self, entry: AutostartEntry) -> None:
         """Avtoishga tushish yozuvini olib tashlash."""
@@ -1329,6 +1692,14 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, tr("cleaner.no_options_title"), tr("cleaner.no_options"))
             return
 
+        if self._operation_busy():
+            return
+        options = [self._chk_apt_cache, self._chk_apt_autoremove, self._chk_apt_leftovers, self._chk_flatpak, self._chk_journal]
+        selected = "\n".join("• " + box.text() + tr("cleaner.each_unknown") for box in options if box.isChecked())
+        if not self._confirm_action(tr("cleaner.confirm_title"), tr("cleaner.confirm_details", selected=selected), tr("cleaner.confirm_button")):
+            return
+        self._clean_results = []
+
         # Terminalni tozalaymiz
         self._clean_terminal.clear()
         self._clean_terminal.insertPlainText(tr("cleaner.started_terminal"))
@@ -1355,13 +1726,6 @@ class MainWindow(QMainWindow):
     def _on_clean_terminal_output(self, text: str) -> None:
         """Terminal oynasiga qator qo'shadi (Visual buffer optimallashtirishi bilan)."""
         self._clean_terminal.insertPlainText(text)
-        # Scroll limit va laglarning oldini olish uchun maksimal 1000 qator saqlaymiz
-        doc = self._clean_terminal.document()
-        if doc is not None and doc.blockCount() > 1000:
-            cursor = self._clean_terminal.textCursor()
-            cursor.movePosition(cursor.MoveOperation.Start)
-            cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.KeepAnchor, 100)
-            cursor.removeSelectedText()
         self._clean_terminal.ensureCursorVisible()
 
     def _on_clean_progress(self, message: str) -> None:
@@ -1371,14 +1735,22 @@ class MainWindow(QMainWindow):
         self._add_error(tr("cleaner.error_log", message=message))
 
     def _on_clean_finished_step(self, success: bool, message: str) -> None:
-        # Har qadam tugaganda status barni yangilab turamiz
-        pass
+        self._clean_results.append((success, message))
+        self._clean_terminal.insertPlainText(("✓ " if success else "✗ ") + message + "\n")
 
     def _on_clean_finished_all(self) -> None:
+        self._disk_timer.start()
         self._start_clean_btn.setEnabled(True)
         self._start_clean_btn.setText(f"  {tr('cleaner.start')}")
-        self._status_bar.showMessage(tr("cleaner.done_status"), 8000)
-        QMessageBox.information(self, tr("cleaner.done_title"), tr("cleaner.done"))
+        failures = sum(not success for success, _ in self._clean_results)
+        if failures:
+            message = tr("cleaner.partial_result", failed=failures, total=len(self._clean_results))
+            self._status_bar.showMessage(message, 10000)
+            QMessageBox.warning(self, tr("cleaner.result_title"), message)
+        else:
+            message = tr("cleaner.success_result", total=len(self._clean_results))
+            self._status_bar.showMessage(message, 8000)
+            QMessageBox.information(self, tr("cleaner.result_title"), message)
 
     # ── Yordamchi ──────────────────────────────────────────────────────────
 
@@ -1426,16 +1798,43 @@ class MainWindow(QMainWindow):
         
         self._errors.append(full_message)
         self._errors_list.addItem(full_message)
+        self._copy_errors_btn.setEnabled(True)
+        self._copy_all_errors_btn.setEnabled(True)
         
         # Tab nomini yangilash (agar xatoliklar bo'lsa)
         count = len(self._errors)
-        self._tabs.setTabText(self._TAB_ERRORS, self._errors_tab_title())
+        self._set_tab_title(self._TAB_ERRORS, self._errors_tab_title())
+
+    def _show_errors_menu(self, pos) -> None:
+        if not self._errors:
+            return
+        item = self._errors_list.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self._errors_list.setCurrentItem(item)
+        menu = QMenu(self._errors_list)
+        selected = menu.addAction(tr("errors.copy_selected"))
+        selected.setEnabled(bool(self._errors_list.selectedItems()))
+        selected.triggered.connect(self._copy_errors)
+        all_errors = menu.addAction(tr("errors.copy_all"))
+        all_errors.triggered.connect(lambda: self._copy_errors(copy_all=True))
+        menu.exec(self._errors_list.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _copy_errors(self, *, copy_all=False):
+
+        rows = sorted(index.row() for index in self._errors_list.selectedIndexes())
+        entries = [self._errors_list.item(row).text() for row in rows] if rows and not copy_all else self._errors
+        if entries:
+            QApplication.clipboard().setText("\n".join(entries))
+            self._status_bar.showMessage(tr("errors.copied", count=len(entries)), 3000)
 
     def _clear_errors(self) -> None:
         """Xatoliklar ro'yxatini tozalaydi."""
         self._errors.clear()
         self._errors_list.clear()
-        self._tabs.setTabText(self._TAB_ERRORS, self._errors_tab_title())
+        self._copy_errors_btn.setEnabled(False)
+        self._copy_all_errors_btn.setEnabled(False)
+        self._set_tab_title(self._TAB_ERRORS, self._errors_tab_title())
 
     def _pulse_status_bar(self, active: bool) -> None:
         """Status bar matnini pulsatsiya qilish."""
@@ -1453,9 +1852,9 @@ class MainWindow(QMainWindow):
         mime = event.mimeData()
         if mime.hasUrls():
             urls = mime.urls()
-            if urls:
+            if len(urls) == 1:
                 path = urls[0].toLocalFile()
-                if path.lower().endswith((".deb", ".appimage")):
+                if path.lower().endswith((".deb", ".appimage", *ARCHIVE_SUFFIXES)):
                     event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
@@ -1463,40 +1862,103 @@ class MainWindow(QMainWindow):
         mime = event.mimeData()
         if mime.hasUrls():
             urls = mime.urls()
-            if urls:
+            if len(urls) == 1:
                 file_path = urls[0].toLocalFile()
                 if os.path.isfile(file_path):
                     self._handle_dropped_file(file_path)
 
     def _handle_dropped_file(self, file_path: str) -> None:
-        """Sudrab tashlangan faylni o'rnatish yoki mavjudini yangilash."""
+        """One review flow for file chooser and drag-and-drop."""
+        if self._operation_busy():
+            return
+        if not os.path.isfile(file_path):
+            QMessageBox.warning(self, tr("error.title"), tr("install.file_missing"))
+            return
         filename = os.path.basename(file_path)
-
-        # Agar AppImage bo'lsa, eskisini o'chirib yangilash
+        if filename.lower().endswith(ARCHIVE_SUFFIXES):
+            self._planning = True
+            try:
+                self._archive_stage = tempfile.TemporaryDirectory(prefix="dam_review_")
+            except OSError as exc:
+                self._planning = False
+                QMessageBox.warning(self, tr("error.title"), str(exc))
+                return
+            self._status_bar.showMessage(tr("archive.reading"))
+            self._archive_worker = ArchiveReviewWorker(file_path, self._archive_stage.name, self)
+            self._archive_worker.ready.connect(partial(self._review_archive, file_path))
+            self._archive_worker.start()
+            return
+        if not filename.lower().endswith((".appimage", ".deb")):
+            QMessageBox.warning(self, tr("error.title"), tr("install.unsupported"))
+            return
         if filename.lower().endswith(".appimage"):
             from core.appimage_manager import APPIMAGE_DIR
-            dest_path = os.path.join(APPIMAGE_DIR, filename)
+            if os.path.lexists(os.path.join(APPIMAGE_DIR, filename)):
+                QMessageBox.warning(self, tr("install.conflict_title"), tr("install.conflict", filename=filename))
+                return
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            QMessageBox.warning(self, tr("error.title"), tr("install.file_missing"))
+            return
+        details = tr("install.confirm_details", path=os.path.abspath(file_path), size=size)
+        if filename.lower().endswith(".appimage"):
+            details = tr("appimage.confirm", path=file_path, dest=os.path.join(APPIMAGE_DIR, filename), size=size)
+        if not self._confirm_action(tr("install.confirm_title"), details, tr("install.confirm_button")):
+            return
+        self._begin_install(file_path)
 
-            # Agar shu nomli AppImage allaqachon mavjud bo'lsa (Update/Overwrite)
-            if os.path.exists(dest_path):
-                reply = QMessageBox.question(
-                    self,
-                    "AppImage Yangilash",
-                    f"«{filename}» allaqachon mavjud. Uni yangi versiyaga yangilaymizmi? (Eski fayl o'chiriladi)",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes
-                )
-                if reply == QMessageBox.StandardButton.Yes:
-                    try:
-                        # Eskisini o'chirish
-                        os.remove(dest_path)
-                    except Exception as e:
-                        self._add_error(f"Eski AppImage faylini o'chirishda xatolik: {e}")
+    def _clear_archive_stage(self):
+        if self._archive_stage:
+            self._archive_stage.cleanup()
+            self._archive_stage = None
 
-        self._show_install_dialog(filename)
+    def _review_archive(self, path, packages, error):
+        started = False
+        try:
+            if self._close_pending:
+                return
+            if error:
+                QMessageBox.warning(self, tr("error.title"), error)
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle(tr("archive.select"))
+            dialog.resize(560, 400)
+            layout = QVBoxLayout(dialog)
+            label = QLabel(tr("archive.review"))
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            choices = QListWidget()
+            for package in packages:
+                item = QListWidgetItem(os.path.relpath(package, self._archive_stage.name), choices)
+                item.setCheckState(Qt.CheckState.Checked)
+            layout.addWidget(choices)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+            install = buttons.addButton(tr("install.confirm_button"), QDialogButtonBox.ButtonRole.AcceptRole)
+            buttons.rejected.connect(dialog.reject)
+            buttons.accepted.connect(dialog.accept)
+            choices.itemChanged.connect(lambda: install.setEnabled(any(
+                choices.item(i).checkState() == Qt.CheckState.Checked for i in range(choices.count()))))
+            layout.addWidget(buttons)
+            accepted = dialog.exec()
+            dialog.deleteLater()
+            if accepted:
+                selected = [pkg for i, pkg in enumerate(packages)
+                            if choices.item(i).checkState() == Qt.CheckState.Checked]
+                if selected:
+                    self._begin_install(path, selected)
+                    started = True
+                    return
+        finally:
+            self._planning = False
+            if not started:
+                self._clear_archive_stage()
+                self._status_bar.showMessage(tr("ready"))
+
+    def _begin_install(self, file_path, packages=None):
+        self._show_install_dialog(os.path.basename(file_path))
         self._install_file_btn.setEnabled(False)
-
-        self._install_worker = InstallWorker(file_path, self)
+        self._install_worker = InstallWorker(file_path, self, packages)
         self._install_worker.progress.connect(self._on_install_progress)
         self._install_worker.terminal_output.connect(self._on_install_terminal_output)
         self._install_worker.finished.connect(self._on_install_finished)

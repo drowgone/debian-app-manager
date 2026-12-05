@@ -8,6 +8,7 @@ Barcha subprocess chaqiruvlari list shaklida (shell=True siz).
 
 import os
 import subprocess
+import re
 
 
 # ── Xavfsiz papkalar — faqat shulardan qo'lda o'chirish mumkin ────────────
@@ -55,7 +56,7 @@ def _is_safe_path(path: str) -> bool:
 
     # Faqat ruxsat etilgan papkalardan o'chirish
     for prefix in _SAFE_MANUAL_PREFIXES:
-        if real_path.startswith(prefix):
+        if real_path.startswith(prefix.rstrip(os.sep) + os.sep):
             return True
 
     return False
@@ -71,7 +72,7 @@ def remove_apt_package(package_name: str) -> tuple[bool, str]:
     Returns:
         (success, message) juftligi.
     """
-    if not package_name or not package_name.replace("-", "").replace(".", "").replace("+", "").replace(":", "").isalnum():
+    if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?", package_name or ""):
         return False, f"Noto'g'ri paket nomi: {package_name}"
 
     try:
@@ -102,7 +103,7 @@ def remove_snap_package(snap_name: str) -> tuple[bool, str]:
     Returns:
         (success, message) juftligi.
     """
-    if not snap_name or not snap_name.replace("-", "").replace(".", "").replace("_", "").isalnum():
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", snap_name or ""):
         return False, f"Noto'g'ri snap nomi: {snap_name}"
 
     try:
@@ -143,7 +144,7 @@ def remove_flatpak_app(app_id: str) -> tuple[bool, str]:
     Returns:
         (success, message) juftligi.
     """
-    if not app_id:
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", app_id or ""):
         return False, "Flatpak ilova ID'si bo'sh"
 
     try:
@@ -179,7 +180,7 @@ def remove_manual_app(desktop_path: str) -> tuple[bool, str]:
     real_path = os.path.realpath(desktop_path)
 
     # Xavfsizlik tekshiruvi
-    if not _is_safe_path(real_path):
+    if not _is_safe_path(real_path) or os.path.islink(desktop_path):
         return False, f"Xavfsizlik: '{real_path}' tizim papkasida — o'chirish taqiqlangan"
 
     if not os.path.isfile(real_path):
@@ -188,20 +189,6 @@ def remove_manual_app(desktop_path: str) -> tuple[bool, str]:
     try:
         os.remove(real_path)
         return True, f"'{os.path.basename(desktop_path)}' muvaffaqiyatli o'chirildi"
-    except PermissionError:
-        # pkexec bilan qayta urinish
-        try:
-            result = subprocess.run(
-                ["pkexec", "rm", real_path],
-                capture_output=True, text=True, timeout=30,
-            )
-            if result.returncode == 0:
-                return True, f"'{os.path.basename(desktop_path)}' muvaffaqiyatli o'chirildi"
-            if result.returncode == 126:
-                return False, "Foydalanuvchi amalni bekor qildi"
-            return False, f"O'chirishda xatolik: {result.stderr.strip()}"
-        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
-            return False, f"Xatolik: {e}"
     except OSError as e:
         return False, f"Xatolik: {e}"
 

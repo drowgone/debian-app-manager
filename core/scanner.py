@@ -4,6 +4,7 @@ dasturlar ro'yxatini yig'ish moduli.
 """
 
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,12 +19,17 @@ SYSTEM_SNAPS = frozenset({
 })
 
 # ── .desktop fayl joylashuvi ───────────────────────────────────────────────
-DESKTOP_DIRS = [
-    "/usr/share/applications",
-    "/usr/local/share/applications",
+# XDG override precedence: user entries take priority over system entries.
+_DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+_DATA_DIRS = (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+DESKTOP_DIRS = [os.path.join(_DATA_HOME, "applications")]
+DESKTOP_DIRS += [os.path.join(directory, "applications") for directory in _DATA_DIRS if directory]
+DESKTOP_DIRS += [
+    os.path.expanduser("~/.local/share/flatpak/exports/share/applications"),
+    "/var/lib/flatpak/exports/share/applications",
     "/var/lib/snapd/desktop/applications",
-    os.path.expanduser("~/.local/share/applications"),
 ]
+
 
 # ── Faqat Settings/System kategoriyali dasturlarni o'tkazib yuborish ───────
 _SYSTEM_ONLY_CATEGORIES = {"Settings", "System"}
@@ -43,6 +49,7 @@ class App:
     date: str = ""       # o'rnatilgan/yangilangan sana (YYYY-MM-DD)
     has_update: bool = False
     new_version: str = ""
+    update_size: str = ""
 
 
 # ── APT yordamchi funksiyalar ──────────────────────────────────────────────
@@ -76,15 +83,37 @@ def get_dpkg_owners(paths: list[str]) -> dict[str, str]:
             )
             for line in result.stdout.splitlines():
                 if ":" in line:
-                    parts = line.split(":", 1)
-                    package = parts[0].strip()
+                    # The separator is ': ', not the colon in package:architecture.
+                    package, separator, filepath = line.partition(": ")
+                    if not separator:
+                        continue
+                    package = package.strip()
                     if "," in package:
                         package = package.split(",")[0].strip()
-                    filepath = parts[1].strip()
-                    owners[filepath] = package
+                    owners[filepath.strip()] = package
         except (FileNotFoundError, subprocess.TimeoutExpired):
             pass
     return owners
+
+
+def apt_app_packages(apps):
+    """Match APT desktop apps to package inventory, even with an arch suffix."""
+    return {app.identifier.partition(":")[0] for app in apps if app.source == "apt"}
+
+
+def apt_desktop_packages():
+    """Read the owners of launchable Debian desktop entries, not hidden helpers."""
+    entries = []
+    for path in find_desktop_files(["/usr/share/applications"]):
+        entry = parse_desktop_entry(path)
+        if (entry.get("Type") == "Application" and entry.get("Name")
+                and (entry.get("Exec") or entry.get("DBusActivatable", "").lower() == "true")
+                and all(entry.get(key, "").lower() != "true" for key in ("Hidden", "NoDisplay"))):
+            entries.append(path)
+    try:
+        return {package.partition(":")[0] for package in get_dpkg_owners(entries).values()}
+    except OSError:
+        return set()
 
 
 # ── Snap yordamchi funksiya ────────────────────────────────────────────────
@@ -171,7 +200,7 @@ def get_essential_packages() -> set[str]:
 
 def _is_library_package(package_name: str) -> bool:
     """Paket kutubxona ekanini tekshiradi (nomi lib bilan boshlanadi)."""
-    return package_name.startswith("lib")
+    return package_name.startswith("lib") and not package_name.startswith("libreoffice")
 
 
 # ── Manba aniqlash ─────────────────────────────────────────────────────────
@@ -227,10 +256,13 @@ def _detect_source(
 
     # 4) AppImage tekshiruvi — Exec satrida .appimage bo'lsa (qayerda joylashganidan qat'iy nazar)
     # Bu orqali foydalanuvchi oldin o'rnatgan (boshqa papkadagi) AppImagelar ham aniqlanadi.
-    for part in exec_line.split():
-        clean_part = part.strip('"').strip("'")
-        if clean_part.lower().endswith(".appimage"):
-            return "appimage", clean_part
+    try:
+        exec_parts = shlex.split(exec_line)
+    except ValueError:
+        exec_parts = []
+    for part in exec_parts:
+        if part.lower().endswith(".appimage"):
+            return "appimage", part
 
     # 5) Qo'lda o'rnatilgan
     return "manual", desktop_path
@@ -256,7 +288,7 @@ def _get_apt_metadata() -> dict[str, tuple[str, str, str]]:
     data: dict[str, tuple[str, str, str]] = {}
     try:
         result = subprocess.run(
-            ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Installed-Size}\n"],
+            ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Installed-Size}\n"],
             capture_output=True, text=True, timeout=15,
         )
         if result.returncode == 0:
@@ -273,15 +305,8 @@ def _get_apt_metadata() -> dict[str, tuple[str, str, str]]:
                             size_str = f"{int(size_kb)} KB"
                     except ValueError:
                         size_str = ""
-                    # Sanani aniqlash
+                    # A .list file's mtime is not an installation timestamp.
                     date_str = ""
-                    list_file = f"/var/lib/dpkg/info/{pkg}.list"
-                    if os.path.exists(list_file):
-                        try:
-                            mtime = os.path.getmtime(list_file)
-                            date_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
-                        except OSError:
-                            pass
                     data[pkg] = (ver, size_str, date_str)
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
@@ -309,8 +334,7 @@ def _get_snap_metadata(snap_apps: list[dict]) -> dict[str, tuple[str, str, str]]
                     size_str = f"{mb:.1f} MB"
                 else:
                     size_str = f"{fsize // 1024} KB"
-                mtime = os.path.getmtime(snap_file)
-                date_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+
             except OSError:
                 pass
         data[name] = (version, size_str, date_str)
@@ -327,41 +351,14 @@ def _get_flatpak_metadata(flatpak_apps: list[dict]) -> dict[str, tuple[str, str,
         version = f.get("version", "")
         size = f.get("size", "")
         date_str = ""
-        # Flatpak o'rnatilgan sanasi
-        for base in [
-            f"/var/lib/flatpak/app/{app_id}/current/active/metadata",
-            os.path.expanduser(f"~/.local/share/flatpak/app/{app_id}/current/active/metadata"),
-        ]:
-            if os.path.exists(base):
-                try:
-                    mtime = os.path.getmtime(base)
-                    date_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
-                except OSError:
-                    pass
-                break
+        # Metadata mtime is not a reliable installation date.
         data[app_id] = (version, size, date_str)
     return data
 
 
 def _get_manual_metadata(desktop_path: str) -> tuple[str, str, str]:
-    """Qo'lda o'rnatilgan dasturning versiya, hajm va sanasini qaytaradi."""
-    version = ""
-    size_str = ""
-    date_str = ""
-    try:
-        stat = os.stat(desktop_path)
-        fsize = stat.st_size
-        if fsize >= 1024 * 1024:
-            size_str = f"{fsize / (1024 * 1024):.1f} MB"
-        elif fsize >= 1024:
-            size_str = f"{fsize // 1024} KB"
-        else:
-            size_str = f"{fsize} B"
-        mtime = stat.st_mtime
-        date_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
-    except OSError:
-        pass
-    return version, size_str, date_str
+    """A launcher file's size/mtime do not describe the installed application."""
+    return "", "", ""
 
 
 def _get_appimage_metadata(entry: dict, identifier: str) -> tuple[str, str, str]:
@@ -383,8 +380,7 @@ def _get_appimage_metadata(entry: dict, identifier: str) -> tuple[str, str, str]
                 size_str = f"{fsize // 1024} KB"
             else:
                 size_str = f"{fsize} B"
-            mtime = fstat.st_mtime
-            date_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+
     except OSError:
         pass
     return version, size_str, date_str
@@ -396,7 +392,6 @@ def build_app_list() -> list[App]:
     Kutubxonalar, sistema demonlari va essential paketlar filtrlanadi.
     """
     # Oldindan barcha ma'lumotlarni yig'ish
-    manual_packages = get_manual_apt_packages()
     snap_apps = get_snap_apps()
     snap_names = {s["name"] for s in snap_apps}
     flatpak_apps = get_flatpak_apps()
@@ -412,7 +407,7 @@ def build_app_list() -> list[App]:
     flatpak_meta = _get_flatpak_metadata(flatpak_apps)
 
     apps: list[App] = []
-    seen_identifiers: set[str] = set()
+    seen_identifiers: set[tuple[str, str]] = set()
 
     for dpath in desktop_files:
         entry = parse_desktop_entry(dpath)
@@ -443,19 +438,23 @@ def build_app_list() -> list[App]:
         # AppImage: desktop fayldagi X-AppImage-Managed kaliti bilan ham tekshirish
         if source == "manual" and is_appimage_managed(entry):
             # Exec satridagi AppImage faylini identifier sifatida ishlatish
-            for part in exec_line.split():
-                clean_part = part.strip('"').strip("'")
-                if clean_part.lower().endswith(".appimage"):
+            try:
+                exec_parts = shlex.split(exec_line)
+            except ValueError:
+                exec_parts = []
+            for part in exec_parts:
+                if part.lower().endswith(".appimage"):
                     source = "appimage"
-                    identifier = clean_part
+                    identifier = part
                     break
             else:
                 source = "appimage"
 
         # Takroriy identifikatorlarni oldini olish
-        if identifier in seen_identifiers:
+        identity = (source, identifier)
+        if identity in seen_identifiers:
             continue
-        seen_identifiers.add(identifier)
+        seen_identifiers.add(identity)
 
         # APT paketlar uchun qo'shimcha filtrlar
         if source == "apt":
@@ -463,7 +462,7 @@ def build_app_list() -> list[App]:
             if _is_library_package(identifier):
                 continue
             # Essential/important paketlar
-            if identifier in essential_packages:
+            if identifier.partition(":")[0] in essential_packages:
                 continue
 
         # Versiya, hajm va sanani olish

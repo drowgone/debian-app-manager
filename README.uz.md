@@ -301,3 +301,16 @@ ehtiyotkorlik bilan tekshiring.
 
 Ushbu loyiha MIT litsenziyasi ostida tarqatiladi. Batafsil ma'lumot
 [LICENSE](LICENSE) faylida.
+
+### Skriptlar va foydalanuvchi paketlari
+
+**Skriptlar** tabi uy papkasidagi pip, pipx, uv, npm, Cargo va RubyGems paketlarini,
+shuningdek, `~/.local/bin` va `~/bin` dagi bajariladigan mustaqil skriptlarni ko‘rsatadi.
+APT, tizim kataloglari va dastur ishga tushirgichlari bu ro‘yxatga kirmaydi.
+**Loyihalar** menyusidan loyiha papkasini qo‘shsangiz, uning manifestlari hamda
+`.venv` / `venv` muhiti tekshiriladi. Manifestdagi bog‘liqlik dastur aynan shu
+nusxani ish vaqtida ishlatayotganining isboti emas.
+**Bog‘lanishlar** oynasida bir paketni bir nechta loyiha, ilova yoki paketga ulash mumkin.
+O‘rnatilgan paketingizni o‘z menejeri orqali yangilang yoki o‘chiring. Mustaqil
+skriptni yangilashda yangi faylni tanlaysiz. Sana fayl metama’lumotidan olingan
+taxminiy qiymat; tizim o‘rnatish jurnalidan olinmaydi.

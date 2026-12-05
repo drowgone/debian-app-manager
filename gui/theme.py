@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtWidgets import QApplication
-from PySide6.QtGui import QGuiApplication, QPalette, QFont, QFontDatabase
+from PySide6.QtWidgets import QApplication, QStyle
+from PySide6.QtGui import QGuiApplication, QPalette, QFont, QFontDatabase, QColor, QIcon, QPainter
 from PySide6.QtCore import Qt
 
 
@@ -132,6 +132,39 @@ def colors() -> dict[str, str]:
     return DARK if is_dark_mode() else LIGHT
 
 
+def apply_palette():
+    app = QApplication.instance()
+    if get_theme_mode() == "auto":
+        return
+    c = colors()
+    palette = QPalette(app.palette())
+    role = QPalette.ColorRole
+    for key, color in {
+        role.Window: "window_bg", role.Base: "surface", role.AlternateBase: "surface_alt",
+        role.Button: "surface_alt", role.WindowText: "text", role.Text: "text",
+        role.ButtonText: "text", role.Highlight: "selection", role.HighlightedText: "text",
+        role.PlaceholderText: "text_muted", role.ToolTipBase: "surface",
+        role.ToolTipText: "text", role.Link: "accent",
+    }.items():
+        palette.setColor(key, QColor(c[color]))
+    for key in (role.WindowText, role.ButtonText, role.Text):
+        palette.setColor(QPalette.ColorGroup.Disabled, key, QColor(c["text_muted"]))
+    app.setPalette(palette)
+
+
+def interface_icon(name, fallback=QStyle.StandardPixmap.SP_FileDialogInfoView, *, foreground=None):
+    """Tint interface glyphs without changing application artwork."""
+    icon = QIcon.fromTheme(name, QApplication.style().standardIcon(fallback))
+    pixmap = icon.pixmap(32, 32)
+    if pixmap.isNull():
+        return icon
+    painter = QPainter(pixmap)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(pixmap.rect(), QColor(foreground or colors()["text"]))
+    painter.end()
+    return QIcon(pixmap)
+
+
 def system_ui_font(size: int = 10, bold: bool = False) -> QFont:
     """Tizim UI shriftini qaytaradi (Cantarell, Ubuntu, Noto Sans)."""
     preferred = ("Cantarell", "Ubuntu", "Noto Sans", "DejaVu Sans", "Sans Serif")
@@ -172,6 +205,7 @@ def monospace_font(size: int = 11) -> QFont:
 # ── Tizim ikonkalari ─────────────────────────────────────────────────────────
 
 TAB_ICONS = {
+    "scripts": "utilities-terminal-symbolic",
     "apps":      "view-grid-symbolic",
     "autostart": "system-run-symbolic",
     "cleaner":   "edit-clear-all-symbolic",
@@ -197,6 +231,22 @@ QMainWindow {{
 }}
 
 /* ── Header panel ── */
+QListWidget#navigation {{
+    background: {c["surface_alt"]};
+    border: none;
+    border-right: 1px solid {c["border_light"]};
+    padding: 16px 8px;
+}}
+QListWidget#navigation::item {{
+    color: {c["text"]};
+    padding: 0 9px;
+    margin: 2px 0;
+    border-radius: 7px;
+}}
+QListWidget#navigation::item:selected {{
+    background: {c["selection"]};
+    color: {c["text"]};
+}}
 QFrame#headerBar {{
     background-color: {c['header_bg']};
     border-bottom: 1px solid {c['border']};
@@ -231,7 +281,7 @@ QTabBar {{
 QTabBar::tab {{
     background-color: transparent;
     color: {c['text_secondary']};
-    padding: 10px 18px;
+    padding: 5px 12px;
     margin-right: 2px;
     border: none;
     border-bottom: 2px solid transparent;
@@ -267,20 +317,45 @@ QFrame#toolbar {{
 
 QLabel#sectionTitle {{
     color: {c['text']};
-    font-size: 13px;
+    font-size: 19px;
     font-weight: bold;
 }}
 
 QLabel#sectionSubtitle {{
     color: {c['text_secondary']};
-    font-size: 11px;
+    font-size: 13px;
 }}
 
 QLabel#countBadge {{
+    background: {c["surface_alt"]};
+    border: 1px solid {c["border"]};
+    border-radius: 8px;
+    padding: 2px 8px;
     color: {c['text_secondary']};
 }}
 
 /* ── Jadval ── */
+QTreeWidget#scriptInventory {{
+    background: {c["surface"]};
+    alternate-background-color: {c["surface_alt"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    selection-background-color: {c["selection"]};
+    selection-color: {c["text"]};
+}}
+QPlainTextEdit#scriptDetails {{
+    background: {c["surface"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 6px;
+}}
+QTreeWidget#scriptInventory::item {{
+    padding: 6px 10px;
+    border-bottom: 1px solid {c['border_light']};
+}}
+QTreeWidget#scriptInventory::item:hover {{
+    background: {c['surface_alt']};
+}}
 QTableWidget {{
     background-color: {c['surface']};
     alternate-background-color: {c['surface_alt']};
@@ -339,12 +414,36 @@ QComboBox {{
     font-size: 13px;
     background-color: {c['surface']};
     color: {c['text']};
-    min-width: 120px;
+    min-width: 88px;
 }}
 
 QComboBox:focus {{
     border: 2px solid {c['accent']};
     padding: 6px 11px;
+}}
+
+
+QWidget#scriptsToolbar QLineEdit {{
+    padding: 3px 7px;
+}}
+QWidget#scriptsToolbar QComboBox {{
+    min-width: 0;
+    padding: 3px 7px;
+    padding-right: 24px;
+}}
+QWidget#scriptsToolbar QPushButton {{
+    min-height: 0;
+    padding: 3px 8px;
+}}
+QWidget#scriptsToolbar QCheckBox {{
+    padding: 0;
+    spacing: 5px;
+}}
+
+QComboBox::down-arrow {{
+    image: url("{os.path.join(os.path.dirname(__file__), 'icons', 'chevron.svg')}");
+    width: 14px;
+    height: 14px;
 }}
 
 QComboBox::drop-down {{
@@ -386,7 +485,7 @@ QPushButton:disabled {{
 }}
 
 QPushButton#refreshBtn {{
-    background-color: {c['accent']};
+    background-color: #245c99;
     color: #ffffff;
     border: none;
     border-radius: 6px;
@@ -395,7 +494,7 @@ QPushButton#refreshBtn {{
 }}
 
 QPushButton#refreshBtn:hover {{
-    background-color: {c['accent_hover']};
+    background-color: #285388;
 }}
 
 QPushButton#refreshBtn:pressed {{
@@ -403,13 +502,13 @@ QPushButton#refreshBtn:pressed {{
 }}
 
 QPushButton#primaryBtn {{
-    background-color: {c['accent']};
+    background-color: #245c99;
     color: #ffffff;
     border: none;
 }}
 
 QPushButton#primaryBtn:hover {{
-    background-color: {c['accent_hover']};
+    background-color: #285388;
 }}
 
 QPushButton#dangerBtn {{
@@ -436,21 +535,15 @@ QCheckBox {{
 }}
 
 QCheckBox::indicator {{
-    width: 18px;
-    height: 18px;
-    border-radius: 4px;
-    border: 2px solid {c['border']};
-    background-color: {c['surface']};
+    width: 16px;
+    height: 16px;
+    border: 1px solid {c["text_muted"]};
+    border-radius: 3px;
+    background: {c["surface"]};
 }}
-
 QCheckBox::indicator:checked {{
-    background-color: {c['accent']};
-    border-color: {c['accent']};
-    image: none;
-}}
-
-QCheckBox::indicator:unchecked:hover {{
-    border-color: {c['accent']};
+    background: #245c99;
+    image: url("{os.path.join(os.path.dirname(__file__), 'icons', 'checked.svg')}");
 }}
 
 /* ── Info banner ── */
@@ -485,14 +578,14 @@ QListWidget {{
     outline: none;
 }}
 
-QListWidget::item {{
+QListWidget#errorList::item {{
     border-bottom: 1px solid {c['border_light']};
     padding: 8px 10px;
     color: {c['danger']};
     border-radius: 4px;
 }}
 
-QListWidget::item:hover {{
+QListWidget#errorList::item:hover {{
     background-color: {c['danger_bg']};
 }}
 

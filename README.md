@@ -45,6 +45,21 @@ Bu bo'lim tizimdagi dasturlarni umumiy ro'yxatda ko'rsatadi. Qidiruv maydoni,
 manba filtri va dastur soni ko'rsatkichi mavjud. Har bir dastur satrida nom,
 manba badge'i va bajariladigan amal tugmalari chiqadi.
 
+### Skriptlar
+
+Terminal vositalari va foydalanuvchi paketlarini alohida ko‘ring. Ro‘yxat APT
+orqali o‘rnatilgan grafik interfeyssiz paketlar, pip, pipx, uv, npm, Cargo,
+RubyGems va mustaqil skriptlarni qamrab oladi. Paketlarni hajmi, sanasi yoki
+nomi bo‘yicha saralash, loyihalar bilan aloqasini ko‘rish va mos paket
+menejeri orqali yangilash yoki o‘chirish mumkin. Tizim paketlari odatda yashirin.
+
+### Disk xaritasi
+
+Yuqori panelda diskning umumiy hajmi va bo‘sh joyi ko‘rsatiladi. Rangli
+bo‘laklar dasturlar, skriptlar, shaxsiy fayllar, kesh va boshqa ma’lumotlarni
+ajratadi. Bo‘lak ustiga kursorni olib boring yoki batafsil ko‘rish uchun
+xaritani bosing. Dastur va paket hajmlari taxminiy.
+
 ### Avtoishga Tushish
 
 Bu bo'lim kompyuter ishga tushganda avtomatik ochiladigan dasturlarni

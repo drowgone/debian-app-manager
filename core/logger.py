@@ -1,33 +1,51 @@
-"""
-Log tizimini sozlash va Debian App Manager loyihasi uchun yagona jurnal yuritish moduli.
-"""
+"""Bounded local diagnostics; never collect credentials or send telemetry."""
+from __future__ import annotations
 
-import os
 import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import re
 
-LOG_DIR = os.path.expanduser("~/.log")
-os.makedirs(LOG_DIR, exist_ok=True)
-LOG_FILE = os.path.join(LOG_DIR, "debian-app-manager.log")
 
-# Logger ni yaratish
-logger = logging.getLogger("debian-app-manager")
-logger.setLevel(logging.DEBUG)
+class _PrivacyFilter(logging.Filter):
+    """Remove common secrets and the user's home path from log messages."""
+    _secret = re.compile(r'(?i)\b(password|passwd|token|authorization|secret)\s*[:=]\s*\S+')
 
-# Formatni sozlash
-formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] (%(filename)s:%(lineno)d) %(message)s")
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        message = self._secret.sub(r'\1=[REDACTED]', message)
+        home = os.path.expanduser('~')
+        if home and home != '/':
+            message = message.replace(home, '~')
+        record.msg = message
+        record.args = ()
+        return True
 
-# Faylga yozish handler'i
-file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
-file_handler.setLevel(logging.DEBUG)
-file_handler.setFormatter(formatter)
-logger.addHandler(file_handler)
 
-# Agar interfeys yoki konsoldan tekshirish kerak bo'lsa, konsolga chiqarish
-console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(formatter)
-logger.addHandler(console_handler)
+def _make_logger() -> logging.Logger:
+    logger = logging.getLogger('debian-app-manager')
+    if logger.handlers:
+        return logger
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    state_root = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state')
+    log_dir = state_root / 'debian-app-manager'
+    try:
+        log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Do not change permissions on parent directories owned by the user.
+        os.chmod(log_dir, 0o700)
+        log_file = log_dir / 'application.log'
+        fd = os.open(log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        handler = RotatingFileHandler(log_file, maxBytes=1024 * 1024, backupCount=3, encoding='utf-8')
+    except OSError:
+        handler = logging.NullHandler()
+    handler.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s'))
+    handler.addFilter(_PrivacyFilter())
+    logger.addHandler(handler)
+    return logger
+
 
 def get_logger() -> logging.Logger:
-    """Ilova uchun mos logger ob'ektini qaytaradi."""
-    return logger
+    return _make_logger()

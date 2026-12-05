@@ -43,39 +43,24 @@ class CleanWorker(QThread):
         self.terminal_output.emit(text)
 
     def run(self) -> None:
-        if self.do_apt_cache:
-            self.progress.emit("APT keshini tozalash boshlandi...")
-            success, msg = clean_apt_cache(self._log)
-            self.finished_step.emit(success, msg)
-            if not success:
-                self.error_occurred.emit(msg)
-
-        if self.do_apt_autoremove:
-            self.progress.emit("APT keraksiz paketlarini tozalash boshlandi...")
-            success, msg = clean_apt_autoremove(self._log)
-            self.finished_step.emit(success, msg)
-            if not success:
-                self.error_occurred.emit(msg)
-
-        if self.do_apt_leftovers:
-            self.progress.emit("O'chirilgan dastur qoldiqlarini tozalash boshlandi...")
-            success, msg = clean_apt_leftovers(self._log)
-            self.finished_step.emit(success, msg)
-            if not success:
-                self.error_occurred.emit(msg)
-
-        if self.do_flatpak:
-            self.progress.emit("Flatpak ishlatilmayotgan kutubxonalarini tozalash boshlandi...")
-            success, msg = clean_flatpak_unused(self._log)
-            self.finished_step.emit(success, msg)
-            if not success:
-                self.error_occurred.emit(msg)
-
-        if self.do_journal:
-            self.progress.emit("Tizim jurnallarini qisqartirish boshlandi...")
-            success, msg = clean_journal_logs(self._log)
-            self.finished_step.emit(success, msg)
-            if not success:
-                self.error_occurred.emit(msg)
-
-        self.finished_all.emit()
+        steps = (
+            (self.do_apt_cache, "APT cache", clean_apt_cache),
+            (self.do_apt_autoremove, "APT autoremove", clean_apt_autoremove),
+            (self.do_apt_leftovers, "APT configuration", clean_apt_leftovers),
+            (self.do_flatpak, "Flatpak unused", clean_flatpak_unused),
+            (self.do_journal, "Journal", clean_journal_logs),
+        )
+        try:
+            for selected, name, function in steps:
+                if not selected:
+                    continue
+                self.progress.emit(name)
+                try:
+                    success, msg = function(self._log)
+                except Exception as exc:
+                    success, msg = False, f"{name}: {exc}"
+                self.finished_step.emit(success, msg)
+                if not success:
+                    self.error_occurred.emit(msg)
+        finally:
+            self.finished_all.emit()

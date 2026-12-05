@@ -1,58 +1,75 @@
-"""Dasturlarni ishga tushirish."""
+"""Launch desktop applications without invoking a shell."""
 
 from __future__ import annotations
 
 import os
-import re
+import shlex
 import subprocess
 
 from core.scanner import App
 
-_FIELD_CODE_RE = re.compile(r"%[fFuUdDnNiIcCkKvVmM]")
 
+def _exec_argv(app: App) -> list[str]:
+    """Interpret supported desktop field codes for a launch with no files.
 
-def _clean_exec_line(exec_line: str) -> str:
-    return _FIELD_CODE_RE.sub("", exec_line).strip()
+    This is deliberately conservative: unknown/deprecated field codes fail
+    closed rather than being passed to a shell or silently misinterpreted.
+    """
+    tokens = shlex.split(app.exec_line, posix=True)
+    result = []
+    for token in tokens:
+        if token in ("%f", "%F", "%u", "%U"):
+            continue
+        if token == "%i":
+            if app.icon:
+                result.extend(["--icon", app.icon])
+            continue
+        out = []
+        i = 0
+        while i < len(token):
+            if token[i] != "%":
+                out.append(token[i])
+                i += 1
+                continue
+            if i + 1 == len(token):
+                raise ValueError("Noto'g'ri desktop field code")
+            code = token[i + 1]
+            if code == "%":
+                out.append("%")
+            elif code == "c":
+                out.append(app.name)
+            elif code == "k":
+                out.append(app.desktop_path)
+            else:
+                raise ValueError(f"Qo'llab-quvvatlanmagan desktop field code: %{code}")
+            i += 2
+        value = "".join(out)
+        if value:
+            result.append(value)
+    return result
 
 
 def launch_app(app: App) -> tuple[bool, str]:
-    """Dasturni ishga tushiradi. (success, message) juftligini qaytaradi."""
+    """Launch via the desktop environment, or a shell-free Exec fallback."""
     if app.desktop_path and os.path.isfile(app.desktop_path):
-        desktop_id = os.path.basename(app.desktop_path)
-        if desktop_id.endswith(".desktop"):
-            desktop_id = desktop_id[:-8]
-
-        for cmd in (
-            ["gtk-launch", desktop_id],
-            ["gio", "launch", app.desktop_path],
-        ):
-            try:
-                subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                return True, ""
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                return False, str(exc)
-
-    if app.exec_line:
-        cleaned = _clean_exec_line(app.exec_line)
-        if not cleaned:
-            return False, "Ishga tushirish buyrug'i bo'sh"
+        # gio takes the actual desktop file, avoiding desktop-ID ambiguity.
         try:
-            subprocess.Popen(
-                cleaned,
-                shell=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return True, ""
-        except OSError as exc:
+            result = subprocess.run(["gio", "launch", app.desktop_path], stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True, errors="replace", timeout=10)
+            return result.returncode == 0, result.stderr.strip()
+        except FileNotFoundError:
+            pass
+        except (OSError, subprocess.TimeoutExpired) as exc:
             return False, str(exc)
 
-    return False, "Ishga tushirish uchun ma'lumot topilmadi"
+    if not app.exec_line:
+        return False, "Ishga tushirish uchun ma'lumot topilmadi"
+    try:
+        argv = _exec_argv(app)
+        if not argv:
+            return False, "Ishga tushirish buyrug'i bo'sh"
+        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True, ""
+    except (ValueError, OSError) as exc:
+        return False, str(exc)

@@ -1,4 +1,7 @@
 import os
+import subprocess
+import tempfile
+from pathlib import Path
 import tarfile
 import zipfile
 from unittest import mock
@@ -9,33 +12,12 @@ from core.installer import install_file
 
 
 def _make_dummy_deb(path: str) -> None:
-    with open(path, "wb") as f:
-        f.write(b"!<arch>\n")
-
-
-def _mock_popen(return_code: int = 0, lines: list[str] | None = None):
-    """subprocess.Popen ni mock qilish uchun yordamchi."""
-    lines = lines or []
-
-    class MockStdout:
-        def __init__(self, output_lines: list[str]) -> None:
-            self._lines = list(output_lines)
-            self._index = 0
-
-        def readline(self) -> str:
-            if self._index < len(self._lines):
-                line = self._lines[self._index]
-                self._index += 1
-                return line if line.endswith("\n") else line + "\n"
-            return ""
-
-        def close(self) -> None:
-            pass
-
-    mock_process = mock.Mock()
-    mock_process.stdout = MockStdout(lines)
-    mock_process.wait.return_value = return_code
-    return mock_process
+    with tempfile.TemporaryDirectory() as directory:
+        control = Path(directory, "DEBIAN", "control")
+        control.parent.mkdir()
+        control.write_text("Package: demo\nVersion: 1\nArchitecture: all\n"
+                           "Maintainer: Test <test@example.org>\nDescription: test package\n")
+        subprocess.run(["dpkg-deb", "--build", directory, path], check=True, capture_output=True)
 
 
 def test_install_file_not_found():
@@ -56,14 +38,14 @@ def test_install_deb_success(tmp_path):
     deb_file = tmp_path / "app.deb"
     _make_dummy_deb(str(deb_file))
 
-    with mock.patch("core.installer.subprocess.Popen") as mock_popen:
-        mock_popen.return_value = _mock_popen(return_code=0)
+    with mock.patch("core.installer._run_and_stream") as mock_run:
+        mock_run.return_value = (0, "")
         success, message = install_file(str(deb_file))
 
     assert success is True
     assert "1 ta .deb paketi" in message
-    mock_popen.assert_called_once()
-    cmd = mock_popen.call_args[0][0]
+    mock_run.assert_called_once()
+    cmd = mock_run.call_args[0][0]
     assert cmd[:4] == ["pkexec", "apt-get", "install", "--yes"]
     assert os.path.abspath(str(deb_file)) in cmd
 
@@ -72,8 +54,8 @@ def test_install_deb_user_cancelled(tmp_path):
     deb_file = tmp_path / "app.deb"
     _make_dummy_deb(str(deb_file))
 
-    with mock.patch("core.installer.subprocess.Popen") as mock_popen:
-        mock_popen.return_value = _mock_popen(return_code=126, lines=["dismissed"])
+    with mock.patch("core.installer._run_and_stream") as mock_run:
+        mock_run.return_value = (126, "dismissed")
         success, message = install_file(str(deb_file))
 
     assert success is False
@@ -86,14 +68,14 @@ def test_install_multiple_debs_single_apt_call(tmp_path):
     _make_dummy_deb(str(deb1))
     _make_dummy_deb(str(deb2))
 
-    with mock.patch("core.installer.subprocess.Popen") as mock_popen:
-        mock_popen.return_value = _mock_popen(return_code=0)
+    with mock.patch("core.installer._run_and_stream") as mock_run:
+        mock_run.return_value = (0, "")
         from core.installer import _install_deb_files
         success, message = _install_deb_files([str(deb1), str(deb2)])
 
     assert success is True
     assert "2 ta .deb paketi" in message
-    cmd = mock_popen.call_args[0][0]
+    cmd = mock_run.call_args[0][0]
     assert cmd[:4] == ["pkexec", "apt-get", "install", "--yes"]
     assert os.path.abspath(str(deb1)) in cmd
     assert os.path.abspath(str(deb2)) in cmd
@@ -197,8 +179,8 @@ def test_install_file_emits_progress_callbacks(tmp_path):
     progress_messages: list[str] = []
     log_messages: list[str] = []
 
-    with mock.patch("core.installer.subprocess.Popen") as mock_popen:
-        mock_popen.return_value = _mock_popen(return_code=0)
+    with mock.patch("core.installer._run_and_stream") as mock_run:
+        mock_run.return_value = (0, "")
         install_file(
             str(deb_file),
             log_callback=log_messages.append,
@@ -206,4 +188,24 @@ def test_install_file_emits_progress_callbacks(tmp_path):
         )
 
     assert any(".deb paketi o'rnatilmoqda" in msg for msg in progress_messages)
-    assert any("$ pkexec apt-get install" in msg for msg in log_messages)
+    assert any("app.deb" in msg for msg in log_messages)
+
+
+def test_stream_deadline_includes_silent_process():
+    import sys
+    from core.command import run_streamed
+
+    chunks = []
+    code, _ = run_streamed([sys.executable, "-c", "import time;print('ready', flush=True);time.sleep(5)"],
+                           chunks.append, timeout=0.5)
+    assert code == -2
+    assert "ready\n" in chunks
+
+
+def test_invalid_deb_fails_before_authorization(tmp_path):
+    path = tmp_path / "wrong.deb"
+    path.write_text("not a Debian package")
+    with mock.patch("core.installer._run_and_stream") as privileged:
+        ok, message = install_file(str(path))
+    assert not ok and "wrong.deb" in message
+    privileged.assert_not_called()
